@@ -27,17 +27,19 @@ async def main(args):
 async def runAccount(args, seed):
     rand = random.Random(seed)
     limit, maxCount = rand.choice((300000, 1200000, 5000000)), rand.choice((2, 4, 8))
-    stocks = {str(100000 + idx): ("가상{0:02d}".format(idx), int(10 ** rand.uniform(2.7, 4.9))) for idx in range(24)}
+    stocks = {str(100000 + idx * 10): ("가상{0:02d}".format(idx), int(10 ** rand.uniform(2.7, 4.9))) for idx in range(24)}
     settings = {
         "vCapitalLimit": limit, "vTradeMaxCount": maxCount, "vBuyAmountValue": rand.choice((30000, 50000)),
         "vOrderCancelSec": 3, "currentTab": seed % 2, "vBuyRate": rand.random() < 0.3,
         "vtsTargetLoss": rand.choice((-10, -4)), "vslTargetLoss": rand.choice((-10, -4)),
     }
+    mode = rand.choice(("0", "auto:stock"))
     problems, maxSlots = [], 0
     async with Bench(stocks=stocks, seed=seed, cash=limit * 2, faults=dict(FAULTS[args.faults]), isAuto=True, tickSec=0.005, stepRate=0.004, flip=0.015, bias=0.77,
                      cancelMode=rand.choice(("confirm", "echo", "silent")), settings=settings) as b:
         b.engine.myStrategy.REJECT_WAIT_SEC = 1
-        await b.engine.start("0")
+        b.engine.RETRY_SEC = 1
+        await b.engine.start(mode)
         for second in range(args.seconds * 10):
             await asyncio.sleep(0.1)
             active = set(b.server.holdings) | {o["code"] for o in b.server.orders.values() if o["side"] == 1 and o["left"] > 0}
@@ -67,9 +69,9 @@ async def runAccount(args, seed):
 
         buys = [row for row in b.server.trades if row["side"] == 1]
         sells = [row for row in b.server.trades if row["side"] == 2]
-        print("{0} seed {1:<3} {2:<7} 한도 {3:>9,} 종목 {4}/{5} 매수체결 {6:>3} 매도체결 {7:>3} 최저순수익 {8} 실현손익 {9:>9,.0f} 취소확인 {10}".format(
+        print("{0} seed {1:<3} {2:<7} 한도 {3:>9,} 종목 {4}/{5} 매수체결 {6:>3} 매도체결 {7:>3} 최저순수익 {8} 실현손익 {9:>9,.0f} 취소확인 {10:<7} 선정 {11}".format(
             "실패" if problems else "정상", seed, args.faults, limit, maxSlots, maxCount, len(buys), len(sells),
-            "{0:.3f}%".format(min(row["net"] for row in sells)) if sells else "-", b.server.profit, b.server.cancelMode))
+            "{0:.3f}%".format(min(row["net"] for row in sells)) if sells else "-", b.server.profit, b.server.cancelMode, mode))
         for text in list(dict.fromkeys(problems))[:15]:
             print("   -", text)
     return 1 if problems else 0

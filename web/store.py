@@ -73,6 +73,12 @@ SETTING_SPEC = {
     "vslTargetProfit"        : (1.5, 1.5, 100.0),
     "vslTargetLoss"          : (-10.0, -50.0, -1.0),
     "vslTouchDivideBuyActive": (True, None, None),
+    # 자동 선정 기준(web/picker.py)
+    "vPickMarketCap"         : (1.0, 0.1, 1000.0),        # 시가총액 최소(조원)
+    "vPickAmount"            : (50.0, 1.0, 100000.0),     # 최근 20일 평균 거래대금 최소(억원)
+    "vPickMaxPrice"          : (50000, 1000, 99999999),   # 주가 최대(원)
+    "vPickRange"             : (4.0, 0.5, 30.0),          # 최근 20일 평균 하루 변동폭 최대(%)
+    "vPickSurge"             : (30.0, 1.0, 1000.0),       # 최근 60일 상승률 제한(%)
 }
 
 

@@ -153,18 +153,21 @@ function renderDetail(next) {
   const { status, account } = state;
   setText("accountName", state.name);
   $("status").className = "status " + statusTone(status);
-  $("status").lastElementChild.textContent = status.isRun && status.ready ? `'${state.condition}' 조건으로 자동매매 실행중` : status.message;
+  $("status").lastElementChild.textContent = status.message;
 
   $("run").textContent = status.isRun ? "정지" : "시작";
   $("run").className = status.isRun ? "primary stop" : "primary";
-  $("run").disabled = !status.isRun && (!status.ready || !state.conditions.length);
+  $("run").disabled = !status.isRun && !status.ready;
   $("condition").disabled = status.isRun;
   $("reload").disabled = status.isRun || !status.connected;
   if (changed("conditions", state.conditions)) {
-    const selected = state.conditions.find(row => row.name === state.condition);
-    $("condition").replaceChildren(...(state.conditions.length
-      ? state.conditions.map(row => new Option(row.name, row.seq, false, row === selected))
-      : [new Option("조건식 없음", "")]));
+    const isAuto = row => row.seq.startsWith("auto:");
+    $("condition").replaceChildren(...[["자동 선정", state.conditions.filter(isAuto)], ["영웅문 조건식", state.conditions.filter(row => !isAuto(row))]].map(([title, rows]) => {
+      const group = el("optgroup", "", ...rows.map(row => new Option(row.name, row.seq, false, row.name === state.condition)));
+      if (!rows.length) group.append(Object.assign(new Option("저장한 조건식이 없습니다", ""), { disabled: true }));
+      group.label = title;
+      return group;
+    }));
   }
 
   setText("kProfit", signed(account.profit) + "원", tone(account.profit));
@@ -194,7 +197,7 @@ function drawStocks() {
       el("div", "right", el("b", "", row.addCount + "회"), el("small", "", "추가매수")));
     return node;
   });
-  $("stocks").replaceChildren(...(rows.length ? rows : [el("p", "empty", "보유종목이 없습니다. 자동매매를 시작하면 조건에 맞는 종목을 매수합니다.")]));
+  $("stocks").replaceChildren(...(rows.length ? rows : [el("p", "empty", "보유종목이 없습니다. 자동매매를 시작하면 감시 종목 중에서 매수 신호가 나온 종목을 삽니다.")]));
 }
 
 // 다음 추가매수 가격과 매도 가격 사이에서 현재가의 위치(세로선은 수수료를 포함한 본전 가격)
@@ -239,7 +242,7 @@ function drawConStocks() {
     row.stockName || row.stockCode, won(row.nowPrice), el("span", tone(row.changeRate), percent(row.changeRate)),
     row.momentCount > 50 ? row.momentStrength + "%" : `수집중 ${row.momentCount}/51`,
     row.momentCount > 50 ? row.momentSell + "%" : "-",
-  ]), "자동매매를 시작하면 표시됩니다.");
+  ]), "자동매매를 시작하면 감시할 종목이 표시됩니다.");
 }
 
 function drawLogs() {
@@ -271,6 +274,13 @@ const FIELDS = [
     ["vBuyRate", "신규매수 금액", [[false, "금액지정"], [true, "비율지정"]]],
     ["vBuyAmountValue", "1종목 신규매수 금액", "원", null, v => !v.vBuyRate],
     ["vBuyRateValue", "비율", "%", "비율지정일 때 1회 매수비율이며, 금액지정일 때도 이 비율만큼은 추가매수용으로 남겨 둡니다."],
+  ]],
+  ["자동 선정 기준", [
+    ["vPickMarketCap", "시가총액 최소", "조원", "자동 선정 · 대형주에만 사용합니다. 관리종목, 거래정지, 투자경고 종목은 항상 제외합니다. 기준을 넓히면 확인할 종목이 늘어나 고르는 시간도 길어집니다."],
+    ["vPickAmount", "하루 거래대금 최소", "억원", "최근 20일 평균"],
+    ["vPickMaxPrice", "주가 최대", "원", "신규매수 금액보다 비싼 종목은 1주도 살 수 없습니다."],
+    ["vPickRange", "하루 변동폭 최대", "%", "최근 20일 동안 하루 고가와 저가 차이의 평균입니다. 작을수록 크게 떨어질 가능성이 낮습니다."],
+    ["vPickSurge", "최근 60일 상승률 제한", "%", "이보다 많이 오른 종목은 제외합니다."],
   ]],
   ["매매 시간", [["vRunStartTime", "시작", "time"], ["vRunEndTime", "종료", "time"]]],
   ["매매 방식", [

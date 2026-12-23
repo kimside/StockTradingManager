@@ -4,6 +4,7 @@ import datetime
 import json
 import os
 import re
+import traceback
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -20,6 +21,8 @@ API_PATH = {
     "ka10074": "/api/dostk/acnt",     # 일자별실현손익
     "ka10075": "/api/dostk/acnt",     # 미체결
     "ka10095": "/api/dostk/stkinfo",  # 지정종목 정보
+    "ka10099": "/api/dostk/stkinfo",  # 시장별 종목 목록
+    "ka10081": "/api/dostk/chart",    # 일봉
     "kt10000": "/api/dostk/ordr",     # 매수주문
     "kt10001": "/api/dostk/ordr",     # 매도주문
     "kt10003": "/api/dostk/ordr",     # 취소주문
@@ -104,6 +107,9 @@ class RateLimiter:
 
 
 class KiwoomClient:
+    IDLE_SEC = 30   # 이 시간 동안 아무것도 받지 못하면 연결이 살아 있는지 확인한다
+    PROBE_SEC = 10  # 확인 요청의 응답을 기다리는 시간
+
     def __init__(self, keys, restUrl=REST_URL, socketUrl=SOCKET_URL, interval=1.1, timeout=10):
         for url in (restUrl, socketUrl):
             if urlsplit(url).hostname not in ALLOW_HOSTS:
@@ -180,9 +186,12 @@ class KiwoomClient:
                 data, _ = await self._post("/oauth2/token", {
                     "grant_type": "client_credentials", "appkey": self.appKey, "secretkey": self.secretKey,
                 })
-                self.token = data["token"]
+                try:
+                    token, expire = data["token"], datetime.datetime.strptime(data["expires_dt"], "%Y%m%d%H%M%S")
+                except (KeyError, TypeError, ValueError):
+                    raise KiwoomError("접근토큰 응답을 해석할 수 없습니다.") from None
+                self.token = token
                 # 유효기간(24시간)이 끝나기 10분 전에 다시 발급받는다
-                expire = datetime.datetime.strptime(data["expires_dt"], "%Y%m%d%H%M%S")
                 self.tokenExpire = max(expire - datetime.timedelta(minutes=10), now + datetime.timedelta(minutes=1))
             return self.token
 
@@ -248,7 +257,18 @@ class KiwoomClient:
             raise KiwoomError(str(data.get("return_msg", "")).strip() or "{0} 오류".format(trnm), data.get("return_code"))
         return data
 
-    # 연결이 끊어지면 다시 연결한다(1초부터 최대 60초 간격)
+    # 공유기 재시작이나 절전처럼 끊어졌다는 신호 없이 회선이 멈추면 오류가 나지 않으므로, 오래 조용하면 직접 확인한다
+    async def _receive(self, ws):
+        try:
+            return await ws.receive(timeout=self.IDLE_SEC)
+        except asyncio.TimeoutError:
+            await ws.send_str(json.dumps({"trnm": "CNSRLST"}))  # 응답이 있는 가벼운 요청(조건식 목록)
+        try:
+            return await ws.receive(timeout=self.PROBE_SEC)
+        except asyncio.TimeoutError:
+            raise KiwoomError("실시간 서버가 응답하지 않습니다.") from None
+
+    # 연결이 끊어지면 다시 연결한다(1초부터 최대 60초 간격). 어떤 오류가 나도 다시 연결하는 것을 멈추지 않는다
     async def run(self):
         delay = 1
         while not self.closing:
@@ -257,14 +277,15 @@ class KiwoomClient:
                 self.onStatus("모의투자 서버에 연결하고 있습니다.")
                 await self.onLogin()
                 token = await self.ensureToken()
-                async with self.session.ws_connect(self.socketUrl + self.socketPaths[0], max_msg_size=0) as ws:
+                async with self.session.ws_connect(self.socketUrl + self.socketPaths[0], max_msg_size=0,
+                                                   timeout=aiohttp.ClientWSTimeout(ws_close=2)) as ws:
                     await ws.send_str(json.dumps({"trnm": "LOGIN", "token": token}))
                     await self._login(ws)
                     self.socket = ws
                     delay = 1
                     connectTask = asyncio.create_task(self.onConnect())
                     while True:
-                        msg = await ws.receive()
+                        msg = await self._receive(ws)
                         if msg.type != aiohttp.WSMsgType.TEXT:
                             break
                         await self._dispatch(ws, json.loads(msg.data))
@@ -273,6 +294,9 @@ class KiwoomClient:
                 self.onStatus("연결 실패: {0}".format(e))
             except (aiohttp.ClientError, ConnectionError, asyncio.TimeoutError, ValueError) as e:
                 self.onStatus("연결 실패: {0}".format(type(e).__name__))
+            except Exception as e:
+                traceback.print_exc()
+                self.onStatus("연결 실패: 예상하지 못한 오류입니다({0}: {1})".format(type(e).__name__, e))
             finally:
                 self.socket = None
                 if connectTask is not None:

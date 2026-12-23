@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import modules.strategy.InfiniteStrategy as strategyModule
 from modules.strategy.InfiniteStrategy import InfiniteStrategy
 from web.kiwoom_rest import INVALID_TOKEN, RATE_LIMIT, KiwoomError, UncertainError, orderNo
+from web.picker import AUTO_MODES, StockPicker
 from web.store import AppSettings, JsonFile, Table
 
 # 전략이 매 틱마다 콘솔에 출력하는 안내는 사용하지 않는다(필요한 내용은 처리내역에 기록한다)
@@ -36,6 +37,7 @@ MARKET_STATE = {
     "a": "시간외 종가매매 시작", "b": "시간외 종가매매 종료", "c": "시간외 단일가 시작", "d": "시간외 단일가 종료",
 }
 MAX_REAL_STOCKS = 180  # 실시간 등록 한도(200종목)보다 여유있게 사용한다
+AUTO_PICK_TIME = "0830"  # 관리종목 지정 등 당일 정보가 반영된 뒤에 자동 선정한다
 
 
 def toInt(value):
@@ -82,6 +84,8 @@ class TradeEngine:
     CONFIRM_SEC = 5       # 취소 확인을 기다리는 시간
     BALANCE_SEC = 2       # 잔고 이벤트와 보유수량이 다를 때 기다리는 시간
     SETTLE_SEC = 0.3      # 잔고 조회 직후 늦게 도착하는 이벤트를 기다리는 시간
+    SAVE_SEC = 10         # 매매상태를 정기적으로 저장하는 간격
+    RETRY_SEC = 60        # 감시할 종목을 찾지 못했을 때 다시 시도하는 간격
 
     def __init__(self, dataDir, accountId="default"):
         self.dataDir = dataDir
@@ -102,7 +106,7 @@ class TradeEngine:
             "nowPrice": int, "orderPrice": int, "orderCount": int, "chejanCount": int, "missCount": int,
             "oriOrderNo": str, "screenNo": str, "isCancel": bool, "recvTime": float,
         })
-        self.conStocks = {}   # 조건검색 종목(편입된 순서)
+        self.conStocks = {}   # 감시할 종목(조건검색에 편입되었거나 자동 선정된 종목)
         self.stockNames = {}  # 종목코드별 종목명, 이름을 확인한 종목만 매매한다
         self.basePrice = {}   # 종목코드별 기준가
 
@@ -135,8 +139,17 @@ class TradeEngine:
         self.conditionName = ""
         self.runLock = asyncio.Lock()
 
+        # 감시할 종목은 매일 새로 찾는다(어제 조건에 맞았던 종목을 오늘 매수하지 않도록)
+        self.picker = StockPicker(os.path.join(dataDir, "daily.json"))
+        self.watchDate = ""      # 감시할 종목을 찾은 날짜
+        self.watchEarly = False  # 장 시작 전에 찾았으므로 시작 시각에 다시 찾아야 하는지
+        self.watchTask = None
+        self.watchMessage = ""
+
         self.logs = collections.deque(maxlen=300)
         self.logId = 0
+        self.logLines = collections.deque(maxlen=5000)  # 아직 파일에 쓰지 못한 처리내역
+        self.isSaveFailed = False
 
         # 저장된 설정과 매매상태
         self.stateFile = JsonFile(os.path.join(dataDir, "state.json"))
@@ -154,6 +167,11 @@ class TradeEngine:
     def rename(self, name):
         self.customName = name
         self.save()
+
+    # 조건식 대신 자동 선정을 사용하면 그 방식
+    @property
+    def autoMode(self):
+        return next((mode for mode, name in AUTO_MODES.items() if name == self.conditionName), None)
 
     # 연결을 끊어도 되는 상태(매매하지 않고, 자동취소를 기다리는 주문도 없다)
     def isIdle(self):
@@ -179,8 +197,22 @@ class TradeEngine:
             self.appSettings.orderList.update((code, name) for code, name in state.get("orderList", []))
             self.orderTags.update(state.get("orderTags", {}))
 
+    # 백신이나 백업 프로그램이 파일을 잡고 있어도 매매를 멈추지 않고, 잠시 뒤에 다시 저장한다
     def save(self):
         self.saveTime = time.monotonic()
+        try:
+            self._saveFiles()
+        except OSError as e:
+            self.saveTime += 1 - self.SAVE_SEC
+            if not self.isSaveFailed:
+                self.isSaveFailed = True
+                self.log("저장", "매매상태를 파일에 저장하지 못해 계속 다시 시도합니다: {0}".format(e), "error")
+        else:
+            if self.isSaveFailed:
+                self.isSaveFailed = False
+                self.log("저장", "매매상태를 정상적으로 저장하였습니다.")
+
+    def _saveFiles(self):
         self.settingFile.save(self.appSettings.toDict())
         self.stateFile.save({
             "date"         : self.today,
@@ -202,10 +234,21 @@ class TradeEngine:
         self.logs.append({
             "id": self.logId, "time": now.strftime("%H:%M:%S"), "title": title, "message": message, "kind": kind, "repeat": 1,
         })
-        logDir = os.path.join(self.dataDir, "log")
-        os.makedirs(logDir, exist_ok=True)
-        with open(os.path.join(logDir, now.strftime("%Y%m%d") + ".log"), "a", encoding="utf-8") as fileData:
-            fileData.write("[{0}] {1}, {2}\n".format(now, title, message))
+        self.logLines.append("[{0}] {1}, {2}\n".format(now, title, message))
+        self._writeLog()
+
+    # 파일에 쓰지 못한 내용은 보관했다가 다음에 함께 쓴다
+    def _writeLog(self):
+        if not self.logLines:
+            return
+        try:
+            logDir = os.path.join(self.dataDir, "log")
+            os.makedirs(logDir, exist_ok=True)
+            with open(os.path.join(logDir, datetime.date.today().strftime("%Y%m%d") + ".log"), "a", encoding="utf-8") as fileData:
+                fileData.write("".join(self.logLines))
+        except OSError:
+            return
+        self.logLines.clear()
 
     # 전략에서 사용하는 안내 함수
     def addConsoleSlot(self, obj):
@@ -286,6 +329,7 @@ class TradeEngine:
         task = asyncio.create_task(run())
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
+        task.add_done_callback(lambda _: coroutine.close())  # 시작하기 전에 취소된 경우
         return task
 
     async def open(self, client):
@@ -313,7 +357,12 @@ class TradeEngine:
         await asyncio.gather(*tasks, return_exceptions=True)
         if self.client is not None:
             await self.client.close()
-        self.save()
+        for _ in range(10):  # 다른 프로그램이 파일을 잡고 있다면 잠시 기다린다
+            self.save()
+            self._writeLog()
+            if not self.isSaveFailed and not self.logLines:
+                break
+            await asyncio.sleep(0.2)
 
     def _onStatus(self, message):
         self.statusMessage = message
@@ -367,8 +416,8 @@ class TradeEngine:
             except KiwoomError as e:
                 self.log("조건검색", "조건식 목록을 불러오지 못했습니다: {0}".format(e), "error")
 
-            # 매매중에 연결이 끊어졌던 경우 조건검색을 다시 등록한다
-            while self.myStrategy.isRun:
+            # 매매중에 연결이 끊어졌던 경우 조건검색을 다시 등록한다(날짜가 바뀌었다면 장 시작 시각에 등록한다)
+            while self.myStrategy.isRun and self.autoMode is None and self.watchDate == self.today:
                 try:
                     await self._openCondition()
                     break
@@ -377,12 +426,89 @@ class TradeEngine:
                     await asyncio.sleep(60)
         except Exception:
             self.logError("연결")
+            await asyncio.sleep(10)
+            if self.client.socket is not None:
+                await self.client.socket.close()  # 준비를 마치지 못한 연결은 끊고 처음부터 다시 연결한다
 
     def _onDisconnect(self):
         self.connected = self.subscribed = self.ready = False
-        self.registered.clear()
+        self.registered = set()  # 끊어진 연결에서 등록하던 결과가 새 연결에 섞이지 않도록 새로 만든다
+        self.seq += 1            # 조회하고 있던 잔고도 사용하지 않는다(끊어진 동안의 체결을 모른다)
 
-    # ------------------------------------------------------------------ 조건검색
+    # ------------------------------------------------------------------ 감시할 종목
+    @staticmethod
+    def _clock():
+        return datetime.datetime.now().strftime("%H%M")
+
+    # 매일 감시할 종목을 새로 찾는 시각
+    def _watchTime(self):
+        startTime = str(self.appSettings.vRunStartTime)
+        return startTime if self.autoMode is None else min(AUTO_PICK_TIME, startTime)
+
+    def _clearWatch(self):
+        if self.watchTask is not None:
+            self.watchTask.cancel()
+            self.watchTask = None
+        self.watchDate = self.watchMessage = ""
+        self.myStrategy.conStrategy.clear()
+        self.conStocks.clear()
+        self.realEvent.set()
+
+    def _startWatch(self):
+        if self.watchTask is not None:
+            self.watchTask.cancel()
+        self.watchMessage = "감시할 종목을 찾고 있습니다."
+        self.watchTask = self.spawn(self._watch())
+
+    async def _watch(self):
+        while True:
+            today, isEarly = self.today, self._clock() < self._watchTime()
+            try:
+                if self.autoMode is None:
+                    await self._renewCondition()
+                else:
+                    await self._pickStocks()
+                if today == self.today:
+                    self.watchDate, self.watchEarly, self.watchMessage = today, isEarly, ""
+                    return
+                continue
+            except (KiwoomError, UncertainError) as e:
+                self.log("종목 선정", "실패하여 {0}초 뒤에 다시 시도합니다: {1}".format(self.RETRY_SEC, e), "error")
+            except Exception:
+                self.logError("종목 선정")
+            self.watchDate, self.watchMessage = "", "감시할 종목을 찾지 못해 잠시 뒤에 다시 시도합니다."
+            await asyncio.sleep(self.RETRY_SEC)
+
+    async def _pickStocks(self):
+        def onProgress(done, total):
+            self.watchMessage = "감시할 종목을 고르고 있습니다. ({0}/{1})".format(done, total)
+
+        rows, message = await self.picker.pick(self.client, self.autoMode, self.appSettings, self.today, onProgress)
+        old, self.conStocks = self.conStocks, {}
+        for code, name in reversed(rows):  # 화면에는 나중에 넣은 종목부터 표시한다
+            self.setName(code, name)
+            self.conStocks[code] = old.get(code) or self._newConStock(code)
+        self.realEvent.set()
+        self.log("종목 선정", message)
+
+    async def _renewCondition(self):
+        if not self.subscribed:
+            raise KiwoomError("서버와 연결이 끊어져 있습니다.")
+        try:
+            await self.client.call({"trnm": "CNSRCLR", "seq": self.conditionSeq})
+        except KiwoomError:
+            pass  # 다시 연결하면서 이미 해제된 경우
+        self.myStrategy.conStrategy.clear()
+        self.conStocks.clear()
+        self.watchDate = self.today  # 등록하는 동안 편입되는 종목도 받는다
+        await self._openCondition()
+        self.realEvent.set()
+        self.log("종목 선정", "'{0}' 조건검색을 오늘 기준으로 새로 시작하였습니다.".format(self.conditionName))
+
+    @staticmethod
+    def _newConStock(code):
+        return {"stockCode": code, "nowPrice": 0, "changeRate": 0.0, "tradeCount": 0, "tradeStrength": 0.0}
+
     async def refreshConditions(self):
         data = await self.client.call({"trnm": "CNSRLST"})
         self.conditions = [{"seq": str(row[0]).strip(), "name": str(row[1]).strip()} for row in data.get("data") or []]
@@ -402,7 +528,7 @@ class TradeEngine:
         if len(code) != 6:
             return
         if code not in self.conStocks:
-            self.conStocks[code] = {"stockCode": code, "nowPrice": 0, "changeRate": 0.0, "tradeCount": 0, "tradeStrength": 0.0}
+            self.conStocks[code] = self._newConStock(code)
             using = set(self.twMyStocks.rows) | {row["stockCode"] for row in self.twChejanStocks.rows.values()}
             for oldCode in list(self.conStocks):
                 if len(using | set(self.conStocks)) <= MAX_REAL_STOCKS:
@@ -417,36 +543,44 @@ class TradeEngine:
                 raise ValueError("이미 자동매매가 실행중입니다.")
             if not self.ready:
                 raise ValueError("서버 연결과 잔고 조회가 끝난 뒤에 시작할 수 있습니다.")
-            names = [row["name"] for row in self.conditions if row["seq"] == str(seq)]
+            names = [row["name"] for row in self._watchModes() if row["seq"] == str(seq)]
             if not names:
-                raise ValueError("조건식을 선택해 주세요.")
+                raise ValueError("종목을 고르는 방식을 선택해 주세요.")
 
             self.conditionName = names[0]
-            try:
-                await self._openCondition()
-            except KiwoomError as e:
-                self.conStocks.clear()
-                raise ValueError("조건검색을 시작하지 못했습니다: {0}".format(e)) from None
+            if self.autoMode is None:
+                try:
+                    await self._openCondition()
+                except KiwoomError as e:
+                    self.conStocks.clear()
+                    raise ValueError("조건검색을 시작하지 못했습니다: {0}".format(e)) from None
+                self.watchDate, self.watchEarly = self.today, self._clock() < self._watchTime()
             self.myStrategy.isRun = True
             self.save()
-            self.log("자동매매", "'{0}' 조건으로 자동매매를 시작합니다.".format(self.conditionName))
+            self.log("자동매매", "'{0}' {1} 자동매매를 시작합니다.".format(self.conditionName, "조건으로" if self.autoMode is None else "방식으로"))
+            if self.autoMode is not None:
+                self._startWatch()  # 종목을 고르는 동안에도 보유종목은 매매한다
+
+    # 종목을 고르는 방식: 자동 선정과 영웅문에서 저장한 조건식
+    def _watchModes(self):
+        return [{"seq": mode, "name": name} for mode, name in AUTO_MODES.items()] + self.conditions
 
     async def stop(self):
         async with self.runLock:
             if not self.myStrategy.isRun:
                 return
             self.myStrategy.isRun = False
-            self.myStrategy.conStrategy.clear()
-            self.conStocks.clear()
-            self.realEvent.set()
+            self._clearWatch()
             self.log("자동매매", "자동매매를 정지하였습니다. 미체결 주문은 설정한 시간이 지나면 취소됩니다.")
-            try:
-                await self.client.call({"trnm": "CNSRCLR", "seq": self.conditionSeq})
-            except KiwoomError:
-                pass  # 연결이 끊어졌다면 조건검색도 이미 해제된 상태이다
+            if self.autoMode is None:
+                try:
+                    await self.client.call({"trnm": "CNSRCLR", "seq": self.conditionSeq})
+                except KiwoomError:
+                    pass  # 연결이 끊어졌다면 조건검색도 이미 해제된 상태이다
 
     # 실행중에도 매매상태는 유지하고 설정값만 바꾼다
     def applySettings(self, values):
+        old = self.appSettings.toDict()
         self.appSettings.apply(values)
         stateKeys = ("isRun", "newBuyWait")
         for key, value in vars(InfiniteStrategy(self)).items():
@@ -455,6 +589,10 @@ class TradeEngine:
                     setattr(self.myStrategy, key, value)
         self.save()
         self.log("설정", "설정을 저장하였습니다.")
+        isPickChanged = any(key.startswith("vPick") and value != old[key] for key, value in self.appSettings.toDict().items())
+        isPicking = self.watchTask is not None and not self.watchTask.done()
+        if isPickChanged and self.myStrategy.isRun and self.autoMode is not None and (isPicking or self.watchDate == self.today):
+            self._startWatch()  # 아직 고를 시각이 되지 않았다면 그때 새 기준으로 고른다
 
     # ------------------------------------------------------------------ 실시간 데이터
     def onReal(self, realType, item, values):
@@ -466,7 +604,8 @@ class TradeEngine:
             elif realType == "04":
                 self._balanceEvent(values)
             elif realType == "02":
-                if values.get("843") == "I" and str(values.get("841", "")).strip() == self.conditionSeq and self.myStrategy.isRun:
+                if values.get("843") == "I" and str(values.get("841", "")).strip() == self.conditionSeq \
+                        and self.myStrategy.isRun and self.autoMode is None and self.watchDate == self.today:
                     self._addConStock(stockCode(values.get("9001")))
             elif realType == "0s":
                 state = MARKET_STATE.get(str(values.get("215", "")).strip())
@@ -511,12 +650,14 @@ class TradeEngine:
         if not self.ready:
             return -1
         order = {**params, "sCode": stockCode(params["sCode"]), "nQty": int(params["nQty"]), "nPrice": int(params["nPrice"]), "uncertain": 0}
+        if self.autoMode is not None:
+            order["reason"] = order["reason"].replace("조건검색", "자동 선정")
         self.inflight.append(order)
         self.seq += 1
+        self.spawn(self._runOrder(order))
         self.log(SCREEN_NAME.get(order["sScrNo"], "주문") if order["nOrderType"] in (1, 2) else SIDE_NAME[order["nOrderType"]],
                  "{0} {1:,}주 × {2:,}원 신청 - {3}".format(order["sRQName"], order["nQty"], order["nPrice"], order["reason"]), "order")
         self.save()
-        self.spawn(self._runOrder(order))
         return 0
 
     # 서버로 보내기 직전에 확인한다(호출한도 때문에 대기하는 동안 상황이 바뀔 수 있다)
@@ -535,7 +676,9 @@ class TradeEngine:
                                          order.get("sOrgOrderNo", ""), lambda: self._guard(order))
         except KiwoomError as e:
             self._orderFail(order, e)
-        except UncertainError as e:
+        except Exception as e:
+            if not isinstance(e, UncertainError):
+                self.logError("주문")
             # 접수되었을 수 있으므로 잠금을 유지하고(중복주문 방지), 서버의 잔고와 미체결 목록으로 결과를 확인한다
             order["uncertain"] = time.monotonic()
             self.log("주문확인", "{0} {1} 결과를 받지 못해 서버에서 확인합니다: {2}".format(order["sRQName"], SIDE_NAME[side], e), "error")
@@ -909,18 +1052,22 @@ class TradeEngine:
                 self.log("실시간 등록", "실패하여 다시 시도합니다: {0}".format(e), "error")
                 self.realEvent.set()
                 await asyncio.sleep(3)
+            except Exception:
+                self.logError("실시간 등록")
+                self.realEvent.set()
+                await asyncio.sleep(10)
 
     async def _updateReal(self):
         codes = list(self.twMyStocks.rows) + [row["stockCode"] for row in self.twChejanStocks.rows.values()] + list(self.conStocks)
-        codes = list(dict.fromkeys(codes))
-        removes = sorted(self.registered - set(codes))
+        codes, registered = list(dict.fromkeys(codes)), self.registered
+        removes = sorted(registered - set(codes))
         if removes:
             await self.client.call({"trnm": "REMOVE", "grp_no": "1", "refresh": "1", "data": [{"item": removes, "type": ["0B"]}]})
-            self.registered.difference_update(removes)
-        adds = [code for code in codes if code not in self.registered]
+            registered.difference_update(removes)
+        adds = [code for code in codes if code not in registered]
         for idx in range(0, len(adds), 50):
             await self.client.call({"trnm": "REG", "grp_no": "1", "refresh": "1", "data": [{"item": adds[idx:idx + 50], "type": ["0B"]}]})
-            self.registered.update(adds[idx:idx + 50])
+            registered.update(adds[idx:idx + 50])
 
         names = [code for code in codes if code not in self.basePrice]
         for idx in range(0, len(names), 50):
@@ -950,9 +1097,15 @@ class TradeEngine:
             self.orderTags.clear()
             self.closed.clear()
             self.cancelCheck.clear()
+            self.basePrice.clear()
+            self._clearWatch()  # 어제의 감시종목과 체결강도를 오늘 매수에 사용하지 않는다
             self.todayProfit = 0
             self.requestSync()
             self.save()
+
+        if self.myStrategy.isRun and self.ready and (self.watchTask is None or self.watchTask.done()) \
+                and (self.watchDate != self.today or self.watchEarly) and self._clock() >= self._watchTime():
+            self._startWatch()
 
         # 미체결 대기시간을 초과한 주문 취소(이 프로그램에서 신청한 주문만)
         if self.ready and self.appSettings.vOrderCancelSecActive:
@@ -968,7 +1121,8 @@ class TradeEngine:
             del self.balance[code]
             self.requestSync()
 
-        if now - self.saveTime > 10:
+        self._writeLog()
+        if now - self.saveTime > self.SAVE_SEC:
             self.save()
 
     # ------------------------------------------------------------------ 화면에 표시할 상태
@@ -984,7 +1138,8 @@ class TradeEngine:
             "id"        : self.accountId,
             "name"      : self.name,
             "condition" : self.conditionName,
-            "status"    : {"connected": self.connected, "ready": self.ready, "message": self.statusMessage, "isRun": self.myStrategy.isRun},
+            "status"    : {"connected": self.connected, "ready": self.ready, "isRun": self.myStrategy.isRun,
+                           "message": self._runMessage() if self.myStrategy.isRun and self.ready else self.statusMessage},
             "account"   : {
                 "cash": self.cash, "orderable": max(0, int(self.getAccountInfo()["vOrderableAmount"] - self.myStrategy.getBuyingAmount())),
                 "buyAmount": buyAmount, "nowAmount": nowAmount, "profit": nowAmount - buyAmount,
@@ -993,6 +1148,14 @@ class TradeEngine:
                 "capitalLimit": self.appSettings.vCapitalLimit,
             },
         }
+
+    def _runMessage(self):
+        if self.watchMessage:
+            return self.watchMessage
+        if self.watchDate != self.today:
+            clock = self._watchTime()
+            return "{0}:{1}에 감시할 종목을 새로 찾습니다. 보유종목은 계속 확인합니다.".format(clock[:2], clock[2:])
+        return "'{0}' {1} 자동매매 실행중 · 감시 {2}종목".format(self.conditionName, "조건으로" if self.autoMode is None else "방식으로", len(self.conStocks))
 
     def getState(self):
         s, isTrailing = self.appSettings, self.appSettings.currentTab == 0
@@ -1023,7 +1186,7 @@ class TradeEngine:
         return {
             **self.getSummary(),
             "customName": self.customName,
-            "conditions": self.conditions,
+            "conditions": self._watchModes(),
             "stocks"    : stocks,
             "orders"    : orders,
             "conStocks" : cons,

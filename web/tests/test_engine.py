@@ -1,14 +1,19 @@
 import asyncio
+import contextlib
+import json
 import os
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from web.kiwoom_rest import KiwoomClient, KiwoomError, loadKeys
 from web.store import AppSettings
 from web.tests.helper import CODE, Bench, until
 
 ONE = {CODE: ("가상전자", 10000)}
+OTHER = "100020"
+TWO = {**ONE, OTHER: ("가상바이오", 10000)}
 
 
 class EngineTest(unittest.IsolatedAsyncioTestCase):
@@ -250,6 +255,192 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((b.engine.myStrategy.tsLossRate, b.engine.myStrategy.tradeMaxCount), (-20.0, 3))
             await b.ticks(8900, 10)
             self.assertEqual(len(b.orders("kt10000")), 1)
+
+    # 백신이나 백업 프로그램이 매매상태 파일을 잡고 있는 동안에도 주문해야 한다
+    async def test_state_file_locked_while_ordering(self):
+        async with Bench(stocks=ONE) as b:
+            await b.run()
+            await b.ticks(10000, 10, 40)
+            with mock.patch("web.store.os.replace", side_effect=PermissionError("사용중인 파일")):
+                await b.ticks(10000, 10, 20)
+                await until(lambda: CODE in b.engine.twMyStocks.rows)
+                await until(lambda: not b.difference())
+                self.assertTrue(b.engine.isSaveFailed)
+            await until(lambda: not b.engine.isSaveFailed)
+            with open(os.path.join(b.dataDir, "state.json"), encoding="utf-8") as fileData:
+                self.assertEqual(list(json.load(fileData)["orderTags"].values()), ["3001"])
+            self.assertEqual(len([row for row in b.engine.logs if row["title"] == "저장"]), 2)  # 실패와 복구를 한 번씩만 알린다
+            await b.ticks(9500, 10)
+            self.assertEqual(len(b.orders("kt10000")), 1)
+
+    async def test_log_file_locked_while_reconnecting(self):
+        async with Bench(stocks=ONE) as b:
+            await b.run()
+            with mock.patch("web.engine.open", create=True, side_effect=PermissionError("사용중인 파일")):
+                await b.server.dropSockets()
+                await until(lambda: not b.engine.ready)
+                await until(lambda: b.engine.ready)
+                b.engine.log("시험", "잠긴 동안의 내용")
+            await until(lambda: not b.engine.logLines)
+            name = os.listdir(os.path.join(b.dataDir, "log"))[0]
+            with open(os.path.join(b.dataDir, "log", name), encoding="utf-8") as fileData:
+                self.assertEqual(fileData.read().count("잠긴 동안의 내용"), 1)
+
+    # 연결하는 동안 예상하지 못한 오류가 나도 다시 연결한다
+    async def test_unexpected_error_while_connecting(self):
+        async with Bench(stocks=ONE) as b:
+            await b.run()
+            post, login, faults = b.client._post, b.client.onLogin, ["token", "login"]
+
+            async def badPost(path, body, headers=None):
+                data, replyHeaders = await post(path, body, headers)
+                if path == "/oauth2/token" and "token" in faults:
+                    faults.remove("token")
+                    del data["expires_dt"]
+                return data, replyHeaders
+
+            async def badLogin():
+                if "login" in faults:
+                    faults.remove("login")
+                    raise RuntimeError("예상하지 못한 오류")
+                await login()
+
+            b.client._post, b.client.onLogin, b.client.token = badPost, badLogin, None
+            await b.server.dropSockets()
+            await until(lambda: not b.engine.ready)
+            with mock.patch("web.kiwoom_rest.traceback.print_exc") as printed:
+                await until(lambda: b.engine.ready, 12)
+                self.assertEqual((faults, printed.call_count), ([], 1))
+            await b.ticks(10000, 10, 60)
+            await until(lambda: CODE in b.server.holdings)
+
+    async def test_unexpected_error_after_connecting(self):
+        async with Bench(stocks=ONE) as b:
+            await b.run()
+            call, faults = b.client.call, ["REG"]
+
+            async def badCall(message):
+                if message["trnm"] in faults:
+                    faults.remove(message["trnm"])
+                    raise RuntimeError("예상하지 못한 오류")
+                return await call(message)
+
+            b.client.call = badCall
+            await b.server.dropSockets()
+            await until(lambda: not b.engine.ready)
+            await until(lambda: b.engine.ready, 20)
+            self.assertEqual(faults, [])
+
+    # 공유기 재시작처럼 끊어졌다는 신호 없이 시세만 멈춘 연결은 스스로 다시 연결해야 한다
+    async def test_dead_line_is_reconnected(self):
+        async with Bench(stocks=ONE) as b:
+            writers, dead = [], set()
+
+            async def pipe(line, reader, writer):
+                with contextlib.suppress(ConnectionError):
+                    while data := await reader.read(65536):
+                        if line not in dead:
+                            writer.write(data)
+
+            async def handle(reader, writer):
+                line = len(writers)
+                serverReader, serverWriter = await asyncio.open_connection("127.0.0.1", int(b.server.socketUrl.rsplit(":", 1)[1]))
+                writers.append((writer, serverWriter))
+                await asyncio.gather(pipe(line, reader, serverWriter), pipe(line, serverReader, writer))
+
+            proxy = await asyncio.start_server(handle, "127.0.0.1", 0)
+            b.client.socketUrl = "ws://127.0.0.1:{0}".format(proxy.sockets[0].getsockname()[1])
+            await b.server.dropSockets()
+            await until(lambda: writers and b.engine.ready)
+            await b.run()
+            await b.ticks(10000, 10, 60)
+            await until(lambda: CODE in b.engine.twMyStocks.rows and not b.difference())
+
+            b.client.IDLE_SEC, b.client.PROBE_SEC = 0.5, 0.3
+            await b.ticks(10000, 10, 1)  # 다음 수신부터 짧은 시간을 적용한다
+            dead.add(0)
+            await until(lambda: not b.engine.ready)
+            await until(lambda: len(writers) == 2 and b.engine.ready)
+            await until(lambda: any(("0B", CODE) in items for ws, items in list(b.server.sockets.items())[1:]))
+            await b.ticks(10500, -10)
+            await until(lambda: b.orders("kt10001"))
+            for pair in writers:
+                for writer in pair:
+                    writer.close()
+            proxy.close()
+
+    # 시세 등록 응답을 받자마자 끊어지면, 끊어진 연결에 등록한 종목을 새 연결에 다시 등록해야 한다
+    async def test_disconnect_while_registering(self):
+        async with Bench(stocks=ONE) as b:
+            call, faults = b.client.call, ["0B"]
+
+            async def badCall(message):
+                result = await call(message)
+                if message["trnm"] == "REG" and message["data"][0]["type"] == faults:
+                    faults.clear()
+                    await b.server.dropSockets()
+                    await until(lambda: not b.engine.connected)
+                return result
+
+            b.client.call = badCall
+            await b.engine.start("0")
+            await until(lambda: not faults and b.engine.ready)
+            await until(lambda: any(("0B", CODE) in items for items in b.server.sockets.values()) and CODE in b.engine.stockNames)
+            await b.ticks(10000, 10, 60)
+            await until(lambda: CODE in b.server.holdings)
+
+    async def test_quiet_line_is_kept(self):
+        async with Bench(stocks=ONE) as b:
+            b.client.IDLE_SEC, b.client.PROBE_SEC = 0.1, 0.5
+            await b.run()
+            socket, before = b.client.socket, b.server.listCount
+            await asyncio.sleep(1)
+            self.assertGreater(b.server.listCount - before, 3)
+            self.assertIs(b.client.socket, socket)
+            self.assertTrue(b.engine.ready)
+
+    # 어제 조건에 맞았던 종목과 어제 모은 체결로 오늘 매수하지 않는다
+    async def test_new_day_renews_condition_stocks(self):
+        async with Bench(stocks=TWO, settings={"vTradeMaxCount": 5, "vRunStartTime": "0900"}) as b:
+            b.engine._clock = lambda: "1000"
+            b.server.conditionStocks = [CODE]
+            await b.run()
+            for _ in range(40):
+                b.server.trade(CODE, 10000, 10)
+            await until(lambda: CODE in b.engine.myStrategy.conStrategy)
+
+            b.engine._clock = lambda: "0000"
+            b.server.conditionStocks = [OTHER]
+            b.engine.today = "2000-01-01"
+            await until(lambda: b.engine.today != "2000-01-01")
+            b.server.send("02", "", {"841": b.engine.conditionSeq, "9001": CODE, "843": "I"})  # 어제 등록한 조건검색의 편입
+            await asyncio.sleep(0.2)
+            self.assertEqual(b.engine.conStocks, {})
+            await b.server.dropSockets()
+            await until(lambda: not b.engine.ready)
+            await until(lambda: b.engine.ready)
+            await asyncio.sleep(1)
+            self.assertEqual((b.engine.conStocks, b.engine.myStrategy.conStrategy), ({}, {}))
+            self.assertIn("09:00", b.engine.getSummary()["status"]["message"])
+
+            b.engine._clock = lambda: "0900"
+            await until(lambda: list(b.engine.conStocks) == [OTHER])
+            await asyncio.sleep(0.6)
+            self.assertFalse(b.engine.watchEarly)
+            await b.ticks(10000, 10, 60)
+            self.assertEqual(b.orders("kt10000"), [])
+
+    # 장이 열리기 전에 시작했다면 장 시작 시각에 조건검색을 다시 등록한다
+    async def test_condition_started_early_is_renewed(self):
+        async with Bench(stocks=TWO, settings={"vRunStartTime": "0900"}) as b:
+            b.engine._clock = lambda: "0800"
+            b.server.conditionStocks = [CODE]
+            await b.run()
+            await asyncio.sleep(0.6)
+            self.assertEqual(list(b.engine.conStocks), [CODE])
+            b.server.conditionStocks = [OTHER]
+            b.engine._clock = lambda: "0900"
+            await until(lambda: list(b.engine.conStocks) == [OTHER])
 
 
 class SafetyTest(unittest.TestCase):

@@ -9,6 +9,8 @@ import random
 
 from aiohttp import WSMsgType, web
 
+from web.picker import ETF_CODES
+
 BUY_FEE = SELL_FEE = 0.0035
 TAX = 0.002
 
@@ -22,8 +24,13 @@ DEMO_STOCKS = [STOCKS, {
     "200050": ("모의물류", 13700), "200060": ("모의소재", 3215),
 }, {
     "300010": ("예시로봇", 18640), "300020": ("예시금융", 41250), "300030": ("예시미디어", 5480), "300040": ("예시기계", 11930),
-    "300050": ("예시유통", 2365), "300060": ("예시보안", 7790),
+    "300050": ("예시유통", 2365), "300060": ("예시보안", 7790), "069500": ("예시 코스피200 ETF", 34500), "229200": ("예시 코스닥150 ETF", 13800),
 }]
+# 종목정보의 기본값. FakeKiwoom.details에서 종목별로 바꿀 수 있다
+DETAIL = {
+    "marketCap": 2e12, "auditInfo": "정상", "orderWarning": "0", "state": "증거금20%|담보대출|신용가능",
+    "amount": 1e10, "range": 3.0, "surge": 5.0, "days": 80, "isHalt": False,  # 일봉: 거래대금(원), 하루 변동폭(%), 60일 상승률(%), 상장 후 일수
+}
 
 
 def fee(amount, rate):
@@ -60,6 +67,8 @@ class FakeKiwoom:
         self.sockets = {}     # {ws: 등록된 종목}
         self.conditions = [("0", "가상 급등주"), ("1", "가상 거래량")]
         self.conditionStocks = list(self.stocks)
+        self.listCount = 0    # 조건식 목록을 요청받은 횟수
+        self.details = {}     # {code: DETAIL에서 바꿀 값}
         self.badPaths = set()
         self.tokens = set()
         self.lastCall = {}
@@ -172,6 +181,35 @@ class FakeKiwoom:
             "stk_cd": code, "stk_nm": self.stocks[code][0], "cur_prc": "+" + str(self.price[code]), "base_pric": str(self.base[code]),
             "flu_rt": "{0:+.2f}".format((self.price[code] / self.base[code] - 1) * 100),
         } for code in body["stk_cd"].split("|") if code in self.stocks]}
+
+    @staticmethod
+    def market(code):  # 0: 코스피, 10: 코스닥, 8: ETF
+        return "8" if code in ETF_CODES else "10" if code[4] in "13579" else "0"
+
+    def _ka10099(self, body):
+        result = []
+        for code, (name, _) in self.stocks.items():
+            info = {**DETAIL, **self.details.get(code, {})}
+            if self.market(code) == body["mrkt_tp"]:
+                result.append({
+                    "code": code, "name": name, "listCount": str(int(info["marketCap"] / self.base[code])).zfill(16), "auditInfo": info["auditInfo"],
+                    "lastPrice": str(self.base[code]).zfill(8), "state": info["state"], "marketCode": body["mrkt_tp"], "orderWarning": info["orderWarning"],
+                })
+        return {"list": result}
+
+    # 오늘 일봉은 아직 끝나지 않았으므로 자동 선정에서 빼야 한다. 바로 알 수 있도록 큰 값을 넣는다
+    def _ka10081(self, body):
+        info = {**DETAIL, **self.details.get(body["stk_cd"], {})}
+        today, base, rows = datetime.datetime.strptime(body["base_dt"], "%Y%m%d"), self.base[body["stk_cd"]], []
+        for day in range(info["days"] + 1):
+            close = base * 3 if day == 0 else base if day <= 40 else base / (1 + info["surge"] / 100)
+            isHalt, spread = info["isHalt"] and day <= 3, close * (0.3 if day == 0 else info["range"] / 200)
+            rows.append({
+                "dt": (today - datetime.timedelta(days=day)).strftime("%Y%m%d"), "cur_prc": "-{0:.0f}".format(close),
+                "trde_qty": "0" if isHalt else "{0:.0f}".format(info["amount"] / close), "open_pric": "0" if isHalt else "{0:.0f}".format(close),
+                "high_pric": "0" if isHalt else "+{0:.0f}".format(close + spread), "low_pric": "0" if isHalt else "-{0:.0f}".format(close - spread),
+            })
+        return {"stk_cd": body["stk_cd"], "stk_dt_pole_chart_qry": rows}
 
     # ------------------------------------------------------------------ 주문
     def _kt10000(self, body):
@@ -312,6 +350,7 @@ class FakeKiwoom:
                 self.pong = True
                 continue
             if trnm == "CNSRLST":
+                self.listCount += 1
                 reply["data"] = [list(row) for row in self.conditions]
             elif trnm == "CNSRREQ":
                 reply.update({"seq": data["seq"], "data": [{"jmcode": "A" + code} for code in self.conditionStocks]})
