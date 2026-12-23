@@ -141,7 +141,7 @@ class KiwoomAPI(LogMaker, metaclass=Singleton):
 
             if self.userInfo.getServerGubun != "1":
                 self.buyTaxRate  = 0.00015;
-                self.setlTaxRate = 0.00015;
+                self.sellTaxRate = 0.00015;
 
             self.apiMsgSignal.emit({
                 "sScrNo" : "9999",
@@ -998,6 +998,7 @@ class KiwoomAPI(LogMaker, metaclass=Singleton):
                 "sRQName": sRQName,
                 "sTrCode": sTrCode,
                 "sMsg"   : "{0} (message from kiwoom Server...)".format(sMsg),
+                "isServerMsg": True,
             });
 
         self.writeLog("kiwoom", {

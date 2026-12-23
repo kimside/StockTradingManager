@@ -343,7 +343,8 @@ class Main(QtWidgets.QMainWindow, KiwoomAPI, uic.loadUiType(resource_path("main.
             {"id": "oriOrderNo"  , "name": "원주문번호", "type": str},
             {"id": "screenNo"    , "name": "화면번호"  , "type": str,  "isVisible": False},
             {"id": "bgCol"       , "name": "배경색"    , "type": int,  "isVisible": False, "isBg": True},
-            {"id": "isCancel"    , "name": "취소신청"  , "type": bool, "isVisible": False}
+            {"id": "isCancel"    , "name": "취소신청"  , "type": bool, "isVisible": False},
+            {"id": "recvTime"    , "name": "수신시각"  , "type": float,"isVisible": False}
         ])
         self.twChejanStocks.sortItems(0, QtCore.Qt.DescendingOrder)
 
@@ -556,6 +557,7 @@ class Main(QtWidgets.QMainWindow, KiwoomAPI, uic.loadUiType(resource_path("main.
                             "oriOrderNo" : opt10075.__getitem__("mField12")[index],
                             "bgCol"      : bgCol,
                             "isCancel"   : False,
+                            "recvTime"   : time.monotonic(),
                         }
 
                         #미체결잔고 조회시 접수상태인것은 아직 처리가 되지 않은 항목으로 계좌에 반영해야한다.
@@ -605,6 +607,7 @@ class Main(QtWidgets.QMainWindow, KiwoomAPI, uic.loadUiType(resource_path("main.
                             "tsDivSell"   : 0,
                             "tsAddBuy"    : 0,
                             "slAddBuy"    : 0,
+                            "slDivSell"   : 0,
                         }
 
                 for idx in indexResult:
@@ -657,8 +660,8 @@ class Main(QtWidgets.QMainWindow, KiwoomAPI, uic.loadUiType(resource_path("main.
                         self.twChejanStocks.addRows(chejanStock)
 
                     if self.appSettings.vOrderCancelSecActive:
-                        diff = datetime.datetime.now() - chejanStock["chejanTime"]
-                        if diff.seconds > self.appSettings.vOrderCancelSec                                   and \
+                        diff = time.monotonic() - chejanStock["recvTime"]
+                        if diff > self.appSettings.vOrderCancelSec                                           and \
                            chejanStock["isCancel"] == False                                                  and \
                            not chejanStock["orderNo"] in self.twChejanHisStocks.getColumnDatas("oriOrderNo") and \
                            chejanStock["hogaGb"] in ["+매수", "-매도"]:
@@ -760,10 +763,12 @@ class Main(QtWidgets.QMainWindow, KiwoomAPI, uic.loadUiType(resource_path("main.
                 "oriOrderNo" : obj["f904" ], #원주문번호
                 "screenNo"   : obj["f920" ], #화면번호
                 "bgCol"      : bgCol       , #매수/매도/취소/정정 배경색 구분
+                "recvTime"   : time.monotonic(), #수신시각(미체결 대기시간 계산용, 서버시간과 PC시간이 달라도 영향을 받지 않는다)
             }
 
             #에코 데이터.. 주문정정, 주문취소시.. +매수, -매도 마지막 데이터를 에코형식으로 다시 전송해준다..(주문유형이 접수만 수신됨)
             isEcho = False
+            isNew  = self.twChejanStocks.isExist(chejan["orderNo"]) == None
             #우선 체결잔고/체결잔고이력 QTableWidget에 넣는다.(단 취소, 정정건은 체결잔고에 넣지 않는다.)
             if not chejan["hogaGb"] in ["매수취소", "매도취소", "매수정정", "매도정정"]:
                 #(현재 주문번호가 chejanHis에 원주문번호에 존재한다면 무시해야함)
@@ -835,14 +840,16 @@ class Main(QtWidgets.QMainWindow, KiwoomAPI, uic.loadUiType(resource_path("main.
                     3021: StopLoss(매수) 손실 추가매수,
                     """
                     #개발사항: 매수 취소시..  전략부분 원복...
-                    if chejan["screenNo"] == ["3011", "3021"]:
+                    self.myStrategy.newBuying.discard(chejan["stockCode"])
+                    if chejan["screenNo"] in ["3011", "3021"]:
+                        self.myStrategy.addBuyBase.pop(chejan["stockCode"], None)
                         if chejan["stockCode"] in self.appSettings.myStrategy:
                             myStrategy = self.appSettings.myStrategy[chejan["stockCode"]]
                             if chejan["screenNo"] == "3011":
-                                myStrategy["tsAddBuy"] -= 1
+                                myStrategy["tsAddBuy"] = max(0, myStrategy["tsAddBuy"] - 1)
                                 self.appSettings.myStrategy[chejan["stockCode"]] = myStrategy
                             else:
-                                myStrategy["slAddBuy"] -= 1
+                                myStrategy["slAddBuy"] = max(0, myStrategy["slAddBuy"] - 1)
                                 self.appSettings.myStrategy[chejan["stockCode"]] = myStrategy
 
                     #원주문번호를 찾아 해당 주문건을 삭제한다.
@@ -874,10 +881,10 @@ class Main(QtWidgets.QMainWindow, KiwoomAPI, uic.loadUiType(resource_path("main.
                         if chejan["stockCode"] in self.appSettings.myStrategy:
                             myStrategy = self.appSettings.myStrategy[chejan["stockCode"]]
                             if chejan["screenNo"] in ["3012", "3013", "3014", "3015", "3016"]:
-                                myStrategy["tsDivSell"] -= 1
+                                myStrategy["tsDivSell"] = max(0, myStrategy["tsDivSell"] - 1)
                                 self.appSettings.myStrategy[chejan["stockCode"]] = myStrategy
                             else:
-                                myStrategy["slDivSell"] -= 1
+                                myStrategy["slDivSell"] = max(0, myStrategy.get("slDivSell", 0) - 1)
                                 self.appSettings.myStrategy[chejan["stockCode"]] = myStrategy
 
                     #계좌 보유주식 주문가능수량 업데이트(부분 체결이 되었을수도 있기에..  확인해야한다.)
@@ -903,11 +910,13 @@ class Main(QtWidgets.QMainWindow, KiwoomAPI, uic.loadUiType(resource_path("main.
                 elif chejan["hogaGb"] in ["+매수", "-매도"]:
                     #주문 큐에서 해당 내역 삭제
                     if "+매수" == chejan["hogaGb"]:
-                        if (chejan["stockCode"], 1) in self.myStrategy.orderQueue:
-                            self.myStrategy.orderQueue.remove((chejan["stockCode"], 1))
+                        self.myStrategy.orderAccept(chejan["stockCode"], 1)
                     elif "-매도" == chejan["hogaGb"]:
-                        if (chejan["stockCode"], 2) in self.myStrategy.orderQueue:
-                            self.myStrategy.orderQueue.remove((chejan["stockCode"], 2))
+                        #전략에서 신청한 매도는 신청할 때 주문가능수량을 차감한다. 그외 매도(HTS 주문 등)는 접수될 때 차감한다.
+                        if not self.myStrategy.orderAccept(chejan["stockCode"], 2) and isNew:
+                            for myStock in self.twMyStocks.getRowDatas(chejan["stockCode"]):
+                                myStock["reminingCount"] = max(0, myStock["reminingCount"] - int(chejan["orderCount"]))
+                                self.twMyStocks.addRows(myStock)
 
                     if not chejan["orderNo"] in self.twChejanHisStocks.getColumnDatas("oriOrderNo"):
                         self.addConsoleSlot({
@@ -1016,6 +1025,16 @@ class Main(QtWidgets.QMainWindow, KiwoomAPI, uic.loadUiType(resource_path("main.
                 #테스트를 위한 로그기록
             #testLogFile(chejan, tradeStock, self.gbMyAccount.vOrderableAmount.text());
         
+        elif obj["gubun"] == "0" and obj["f919"].strip("0") != "":#주문거부(거부사유가 있을경우)
+            nOrderType = {"+매수": 1, "-매도": 2, "매수취소": 3, "매도취소": 4}.get(obj["f905"], None)
+            if nOrderType != None:
+                self.myStrategy.orderReject(obj["f9001"], nOrderType)
+            self.addConsoleSlot({
+                "sRQName": "주문거부",
+                "sScrNo" : obj["f920"],
+                "sMsg"   : "{0}({1}) '{2}' 주문이 거부되었습니다.(거부사유:{3})".format(obj["f302"], obj["f9001"], obj["f905"], obj["f919"]),
+            })
+
         elif obj["gubun"] == "1":#잔고갱신
             #gubun=0 접수만 되었는데도.. 왜 잔고가 현재정보로 날라옴
             #[매수]에 대한 잔고정보는 여기서 처리함.(체결에서는 단위체결량, 단위체결가가있어 세금&수수료 계산 및 매수가능금액만 업데이트)
@@ -1031,6 +1050,7 @@ class Main(QtWidgets.QMainWindow, KiwoomAPI, uic.loadUiType(resource_path("main.
                 })
 
                 self.twMyStocks.addRows([myStock])
+                self.myStrategy.newBuying.discard(myStock["stockCode"])
                 self.setRealReg("4000", myStock["stockCode"])
 
     #매매주식 세금계산
@@ -1168,19 +1188,16 @@ class Main(QtWidgets.QMainWindow, KiwoomAPI, uic.loadUiType(resource_path("main.
             "vTotalNowAmount" : totalNowAmount,
         })
 
-        vTotalProfit     = 0
-        vTotalProfitRate = 0
-        if totalBuyAmount != 0:
-            vTotalProfit     = totalNowAmount - totalBuyAmount
-            vTotalProfitRate = vTotalProfit / totalBuyAmount * 100
-
         #계좌 당일 손실/수익종료, 당일청산 설정에 따른 자동매매 종료
         dt   = datetime.datetime.now()
         hhmm = "{0:02d}{1:02d}".format(dt.hour, dt.minute)
-        if (self.vAccountPlusEndActive  and self.gbMyAccount.vTodayProfitRate >= self.vAccountPlusEnd ) or \
-           (self.vAccountMinusEndActive and self.gbMyAccount.vTodayProfitRate <= self.vAccountMinusEnd) or \
-           (self.vDayClearActive        and self.vRunEndTime.toString("hhmm") < hhmm):
-            
+        vTodayProfitRate = float(self.gbMyAccount.vTodayProfitRate.text().replace(",", ""))
+        isPlusEnd  = self.vAccountPlusEndActive  and vTodayProfitRate >= self.vAccountPlusEnd
+        isMinusEnd = self.vAccountMinusEndActive and vTodayProfitRate <= self.vAccountMinusEnd
+        isDayClear = self.vDayClearActive        and self.vRunEndTime.toString("hhmm") < hhmm
+
+        #자동매매 실행중일때만 한번 처리한다(처리 후 isRun이 False가 되므로 매 틱마다 반복되지 않는다)
+        if self.myStrategy.isRun and (isPlusEnd or isMinusEnd or isDayClear):
             self.gbMyAccount.uValue1.setEnabled(True)
             self.cbConUp.setEnabled(True)
             self.btnReload.setEnabled(True)
@@ -1197,9 +1214,9 @@ class Main(QtWidgets.QMainWindow, KiwoomAPI, uic.loadUiType(resource_path("main.
             #계좌를 전부 매도 후 종료할지는.. 고민...
             self.myStrategy.stockSellAll()
 
-            if vTotalProfitRate >= self.vAccountPlusEnd:
+            if isPlusEnd:
                 QtWidgets.QMessageBox.about(self, "계좌", "계좌 수익율에 도달하여 자동매매를 종료합니다.")
-            elif vTotalProfitRate <= self.vAccountMinusEnd:
+            elif isMinusEnd:
                 QtWidgets.QMessageBox.about(self, "계좌", "계좌 손실율에 도달하여 자동매매를 종료합니다.")
             else:
                 QtWidgets.QMessageBox.about(self, "계좌", "당일 청산 자동매매를 종료합니다.")
@@ -1230,14 +1247,18 @@ class Main(QtWidgets.QMainWindow, KiwoomAPI, uic.loadUiType(resource_path("main.
         sMsg.append("{0}".format(obj["sMsg"].strip()))
         self.statusbar.showMessage("".join(sMsg), 5000)
 
-        if "(" in obj["sRQName"] and ")" in obj["sRQName"]:
-            stockCode = obj["sRQName"][obj["sRQName"].index("(")+1:obj["sRQName"].index(")")]
+        #서버에서 정상이 아닌 주문 메세지를 받았다면 주문 거부로 처리한다(sRQName: 종목명(종목코드), 종목명에도 괄호가 있을 수 있다)
+        if obj.get("isServerMsg", False) and "(" in obj["sRQName"] and obj["sRQName"].endswith(")"):
+            stockCode = obj["sRQName"][obj["sRQName"].rindex("(")+1:-1]
+            sTrCode   = obj.get("sTrCode", "")
+            isBuy     = obj["sScrNo"] in ["3001", "3011", "3021"]
 
-            #주문 큐에서 해당 내역 삭제
-            if (stockCode, 1) in self.myStrategy.orderQueue:
-                self.myStrategy.orderQueue.remove((stockCode, 1))
-            if (stockCode, 2) in self.myStrategy.orderQueue:
-                self.myStrategy.orderQueue.remove((stockCode, 2))
+            if "CANCEL" in sTrCode:
+                self.myStrategy.orderReject(stockCode, 3 if isBuy else 4)
+            elif not "MODIFY" in sTrCode:
+                isBuy = True  if "BUY"  in sTrCode else isBuy
+                isBuy = False if "SELL" in sTrCode else isBuy
+                self.myStrategy.orderReject(stockCode, 1 if isBuy else 2)
 
         #console출력 내용 log파일로 저장
         msg.append("\n")

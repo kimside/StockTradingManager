@@ -29,7 +29,7 @@ class ModalSetting(QtWidgets.QDialog, uic.loadUiType(resource_path("modules/sett
         self.parent = parent;
         self.setWindowFlags(QtCore.Qt.WindowCloseButtonHint);
         self.settings = QtCore.QSettings("settings/config.ini", QtCore.QSettings.IniFormat);
-        self.getSetting();
+        self.getSetting(True);
         
         self.isChanged = False;
 
@@ -44,7 +44,7 @@ class ModalSetting(QtWidgets.QDialog, uic.loadUiType(resource_path("modules/sett
         self.vslTouchDivideBuyActive.stateChanged.connect(self.changeValue);
         self.tabWidget.currentChanged.connect(self.currentChanged);
     
-    def getSetting(self):
+    def getSetting(self, isStart=False):
         runStartTime = self.settings.value("PROGRAM/vRunStartTime", "0900");
         runEndTime   = self.settings.value("PROGRAM/vRunEndTime"  , "1515");
         runStartTime = QtCore.QTime(int(runStartTime[:2]), int(runStartTime[2:]));
@@ -53,19 +53,17 @@ class ModalSetting(QtWidgets.QDialog, uic.loadUiType(resource_path("modules/sett
         #GENERAL 설정
         self.currentTab  = self.settings.value("currentTab",  0, int);
         self.parent.appSettings.__setattr__("currentTab", self.currentTab);
-        self.lastRunDate = self.settings.value("lastRunDate", QtCore.QDateTime().currentDateTime().toString("yyyyMMdd"));
-        self.parent.appSettings.__setattr__("lastRunDate", self.lastRunDate);
-        self.orderList   = self.settings.value("orderList", set(), set);
-        self.parent.appSettings.__setattr__("orderList", self.orderList);
+
+        #재매수금지 목록과 전략상태(추가매수 이력 등)는 매매 중에 계속 바뀌므로 프로그램을 시작할 때만 파일에서 읽는다
+        #(설정창을 열 때 다시 읽으면 매매 중인 상태가 마지막 저장 상태로 되돌아간다)
+        if isStart:
+            self.loadTradeState();
         
         self.vAutoLogin.setChecked(self.settings.value("vAutoLogin", True, bool));
         self.parent.appSettings.__setattr__("vAutoLogin", self.vAutoLogin.isChecked());
         
         self.tabWidget.setCurrentIndex(self.currentTab);
         
-        self.myStrategy  =  self.settings.value("myStrategy", dict(), dict);
-        self.parent.appSettings.__setattr__("myStrategy", self.myStrategy);
-
         #프로그램 설정
         self.vRunStartTime.setTime(runStartTime);                                                                   #자동매매 시작시간(HHMM)
         self.parent.appSettings.__setattr__("vRunStartTime", runStartTime);
@@ -91,11 +89,12 @@ class ModalSetting(QtWidgets.QDialog, uic.loadUiType(resource_path("modules/sett
         self.parent.appSettings.__setattr__("vReOrderActive", self.vReOrderActive.isChecked());
         self.vDayClearActive.setChecked(self.settings.value("PROGRAM/vDayClearActive", False, bool));               #당일청산(check)
         self.parent.appSettings.__setattr__("vDayClearActive", self.vDayClearActive.isChecked());
-        self.vBuyRate.setChecked(self.settings.value("PROGRAM/vBuyRate", True, bool));                              #매수금액비율(비율지정)(radio)
+        buyRateActive = self.settings.value("PROGRAM/vBuyRate", True, bool);
+        self.vBuyRate.setChecked(buyRateActive);                                                                    #매수금액비율(비율지정)(radio)
+        self.vBuyAmount.setChecked(not buyRateActive);                                                              #매수금액비율(금액지정)(radio), 라디오버튼은 다른 쪽을 선택해야 해제되므로 둘 다 적용한 후에 값을 읽는다
         self.parent.appSettings.__setattr__("vBuyRate", self.vBuyRate.isChecked());
         self.vBuyRateValue.setValue(self.settings.value("PROGRAM/vBuyRateValue", 10, int));                         #매수금액비율(비율지정 값)(%)
         self.parent.appSettings.__setattr__("vBuyRateValue", self.vBuyRateValue.value());
-        self.vBuyAmount.setChecked(self.settings.value("PROGRAM/vBuyAmount", False, bool));                         #매수금액비율(금액지정)(radio)
         self.parent.appSettings.__setattr__("vBuyAmount", self.vBuyAmount.isChecked());
         self.vBuyAmountValue.setValue(self.settings.value("PROGRAM/vBuyAmountValue", 100000, int));                 #매수금액비율(금액지정 값)(원)
         self.parent.appSettings.__setattr__("vBuyAmountValue", self.vBuyAmountValue.value());
@@ -132,20 +131,6 @@ class ModalSetting(QtWidgets.QDialog, uic.loadUiType(resource_path("modules/sett
         self.vslTouchDivideBuy.setValue(self.settings.value("STOP_LOSS/vslTouchDivideBuy", 3, int));                    #손실발생 후 분할매수 횟수(회)
         self.parent.appSettings.__setattr__("vslTouchDivideBuy", self.vslTouchDivideBuy.value());
         
-        today = QtCore.QDateTime().currentDateTime().toString("yyyyMMdd");
-        if self.lastRunDate != today:
-            self.lastRunDate = today;
-            self.settings.setValue("lastRunDate", self.lastRunDate);
-            self.orderList = set([]);
-            self.settings.setValue("orderList", self.orderList);
-            self.parent.appSettings.__setattr__("orderList", self.orderList);
-            #for key in self.myStrategy:
-            #    self.myStrategy[key]["tsActive"   ] = False;
-            #    self.myStrategy[key]["tsHighPrice"] = 0;
-            #    self.myStrategy[key]["tsDivSell"  ] = 0;
-            #self.settings.setValue("myStrategy", self.myStrategy);
-
-        
         self.vAccountPlusEnd.setEnabled(self.vAccountPlusEndActive.isChecked());
         self.vAccountMinusEnd.setEnabled(self.vAccountMinusEndActive.isChecked());
         self.vOrderCancelSec.setEnabled(self.vOrderCancelSecActive.isChecked());
@@ -159,6 +144,23 @@ class ModalSetting(QtWidgets.QDialog, uic.loadUiType(resource_path("modules/sett
             self.vBuyRateValue.setEnabled(False);
             self.vBuyAmountValue.setEnabled(True);
     
+    #매매상태(재매수금지 목록, 전략상태) 불러오기, 날짜가 바뀌었다면 재매수금지 목록은 초기화한다
+    def loadTradeState(self):
+        today            = QtCore.QDateTime().currentDateTime().toString("yyyyMMdd");
+        self.lastRunDate = self.settings.value("lastRunDate", today);
+        self.orderList   = self.settings.value("orderList", set(), set);
+        self.myStrategy  = self.settings.value("myStrategy", dict(), dict);
+
+        if self.lastRunDate != today:
+            self.lastRunDate = today;
+            self.orderList   = set([]);
+            self.settings.setValue("lastRunDate", self.lastRunDate);
+            self.settings.setValue("orderList", self.orderList);
+
+        self.parent.appSettings.__setattr__("lastRunDate", self.lastRunDate);
+        self.parent.appSettings.__setattr__("orderList", self.orderList);
+        self.parent.appSettings.__setattr__("myStrategy", self.myStrategy);
+
     def setSetting(self):
         #GENERAL 설정
         self.settings.setValue("currentTab"                           , self.currentTab);
