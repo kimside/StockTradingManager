@@ -267,13 +267,36 @@ class SafetyTest(unittest.TestCase):
             with self.assertRaises(ValueError, msg=str(values)):
                 settings.apply(values)
 
-    def test_load_keys(self):
+    def loadKeys(self, files):
         with tempfile.TemporaryDirectory() as keyDir:
-            self.assertIsNone(loadKeys(keyDir))
-            for name, text in (("1_appkey.txt", "KEY\n"), ("1_secretkey.txt", "\ufeffSECRET")):
+            for name, text in files.items():
                 with open(os.path.join(keyDir, name), "w", encoding="utf-8") as fileData:
                     fileData.write(text)
-            self.assertEqual(loadKeys(keyDir), ("KEY", "SECRET"))
+            return loadKeys(keyDir)
+
+    def test_load_keys(self):
+        self.assertEqual(self.loadKeys({}), ({}, []))
+        keys, notices = self.loadKeys({
+            "1_appkey.txt": "KEY1\n", "1_appsecret.txt": "\ufeffSECRET1", "2_appkey.txt": "KEY2", "2_secretkey.txt": "SECRET2",
+            "Kim_appkey.txt": "KEY3", "kim_AppSecret.TXT": "SECRET3", "appkey.txt": "KEY4", "appsecret.txt": "SECRET4", "memo.md": "x",
+        })
+        self.assertEqual(keys, {"1": ("KEY1", "SECRET1"), "2": ("KEY2", "SECRET2"), "kim": ("KEY3", "SECRET3"), "default": ("KEY4", "SECRET4")})
+        self.assertEqual(notices, [])
+
+    # 잘못된 파일은 그 계좌만 제외하고, 다른 계좌는 그대로 사용한다
+    def test_load_wrong_keys(self):
+        good = {"1_appkey.txt": "KEY1", "1_appsecret.txt": "SECRET1"}
+        for files, word in (
+            ({"2_appkey.txt": "KEY2"}, "appsecret 파일이 없습니다"),
+            ({"2_appkey.txt": "KEY2", "2_appsecret.txt": " \n"}, "비어 있거나"),
+            ({"2_appkey.txt": "KEY2", "appkey_2.txt": "KEY3", "2_appsecret.txt": "SECRET2"}, "여러 개"),
+            ({"2_appkey.txt": "KEY1", "2_appsecret.txt": "SECRET1"}, "같은 App Key"),
+            ({"두번째.txt": "KEY2"}, "사용하지 않습니다"),
+        ):
+            keys, notices = self.loadKeys({**good, **files})
+            self.assertEqual(keys, {"1": ("KEY1", "SECRET1")})
+            self.assertEqual(len(notices), 1, notices)
+            self.assertIn(word, notices[0])
 
 
 if __name__ == "__main__":

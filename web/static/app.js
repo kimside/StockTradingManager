@@ -40,20 +40,24 @@ async function post(name, body = {}) {
   if (result.error) throw new Error(result.error);
 }
 
+// 화면에 표시하고 있는 계좌에만 적용한다
 async function action(button, name, body) {
+  const { id, name: accountName } = state;
   button.disabled = true;
   try {
-    await post(name, body);
+    await post(name, { ...body, account: id });
   } catch (error) {
-    toast(error.message);
+    toast(`${accountName}: ${error.message}`);
   }
   button.disabled = false;
-  if (state) render(state);
+  if (state) renderDetail(state);
 }
 
 // ---------------------------------------------------------------- 화면 그리기
-let state = null;
-const drawn = {};
+let all = null;    // 모든 계좌의 요약
+let state = null;  // 선택한 계좌의 상세내용
+let drawn = {};
+let isGuide = false;
 
 // 내용이 바뀐 부분만 다시 그린다(스크롤 위치와 선택 상태 유지)
 function changed(name, value) {
@@ -64,15 +68,92 @@ function changed(name, value) {
 }
 
 function render(next) {
+  all = next;
+  const { accounts, detail, notices } = all;
+  const running = accounts.filter(row => row.status.isRun).length;
+
+  setText("mode", all.isDemo ? "데모 · 가짜 시세" : "모의투자", all.isDemo ? "badge demo" : "badge");
+  $("server").className = "status " + (accounts.length && accounts.every(row => row.status.ready) ? "ok" : "");
+  $("server").lastElementChild.textContent = !accounts.length ? "App Key를 기다리고 있습니다."
+    : accounts.length === 1 ? "" : `계좌 ${accounts.length}개 중 ${running}개 실행중`;
+  $("server").hidden = accounts.length === 1;
+  $("openGuide").hidden = all.isDemo || !accounts.length;
+  $("stopAll").hidden = accounts.length < 2;
+  $("stopAll").disabled = !running;
+
+  $("notices").hidden = !notices.length;
+  if (changed("notices", notices)) $("notices").replaceChildren(...notices.map(text => el("li", "", text)));
+  $("guide").hidden = accounts.length > 0 && !isGuide;
+  $("closeGuide").hidden = !accounts.length;
+  setText("keyDir", all.keyDir);
+
+  drawAccounts();
+  $("detail").hidden = !detail;
+  if (detail) {
+    if (!state || state.id !== detail.id) drawn = { notices: drawn.notices };  // 계좌가 바뀌면 모두 다시 그린다
+    renderDetail(detail);
+  }
+  state = detail;
+}
+
+// 누르는 순간에 버튼이 사라지지 않도록 계좌 버튼은 한 번만 만들고 내용만 바꾼다
+const cards = {};
+function drawAccounts() {
+  const { accounts, detail } = all;
+  $("accounts").hidden = accounts.length < 2;
+  for (const id of Object.keys(cards)) {
+    if (!accounts.some(row => row.id === id)) {
+      cards[id].node.remove();
+      delete cards[id];
+    }
+  }
+
+  accounts.forEach((row, idx) => {
+    if (!cards[row.id]) {
+      const card = { name: el("b"), state: el("span"), profit: el("strong"), today: el("span"), slot: el("span") };
+      card.status = el("span", "status", el("i"), card.state);
+      card.node = el("button", "account", el("span", "name", card.name, card.status), card.profit, el("em", "", card.today, card.slot));
+      card.node.type = "button";
+      card.node.onclick = () => select(row.id);
+      cards[row.id] = card;
+    }
+    const card = cards[row.id], { status, account } = row;
+    if ($("accounts").children[idx + 1] !== card.node) $("accounts").insertBefore(card.node, $("accounts").children[idx + 1] || null);
+    card.node.setAttribute("aria-current", String(detail !== null && row.id === detail.id));
+    card.name.textContent = card.name.title = row.name;
+    card.status.className = "status " + statusTone(status);
+    card.state.textContent = !status.ready ? (status.connected ? "잔고 조회 중" : "연결 안 됨") : status.isRun ? "실행중" : "정지";
+    card.profit.textContent = `${signed(account.profit)}원 (${percent(account.profitRate)})`;
+    card.profit.className = tone(account.profit);
+    card.today.textContent = `오늘 실현 ${signed(account.todayProfit)}원`;
+    card.today.className = tone(account.todayProfit);
+    card.slot.textContent = ` · 종목 ${account.slotUsed}/${account.slotMax}`;
+  });
+
+  const sum = key => accounts.reduce((total, row) => total + row.account[key], 0);
+  const today = sum("todayProfit"), offline = accounts.filter(row => !row.status.ready).length;
+  setText("tProfit", signed(sum("profit")) + "원", tone(sum("profit")));
+  $("tToday").replaceChildren(el("span", tone(today), `오늘 실현 ${signed(today)}원`), offline ? ` · 연결 안 된 계좌 ${offline}개` : "");
+  setText("tBuy", `매입 ${won(sum("buyAmount"))}원 / 사용 한도 합계 `
+    + (accounts.some(row => row.account.capitalLimit === 0) ? "제한 없음" : won(sum("capitalLimit")) + "원"));
+}
+
+const statusTone = status => (status.ready ? (status.isRun ? "ok" : "off") : status.connected ? "" : "bad");
+
+// 계좌를 바꾼다. 서버가 선택한 계좌의 내용을 보내면 화면이 바뀐다
+let selected = localStorage.getItem("account") || "";
+function select(id) {
+  selected = id;
+  localStorage.setItem("account", id);
+  if (socket.readyState === WebSocket.OPEN) socket.send(id);
+}
+
+function renderDetail(next) {
   state = next;
   const { status, account } = state;
-  const isWait = status.hasKey && !status.ready;
-
-  setText("mode", state.isDemo ? "데모 · 가짜 시세" : "모의투자", state.isDemo ? "badge demo" : "badge");
-  $("status").className = "status " + (status.ready ? "ok" : isWait && !status.connected ? "bad" : "");
+  setText("accountName", state.name);
+  $("status").className = "status " + statusTone(status);
   $("status").lastElementChild.textContent = status.isRun && status.ready ? `'${state.condition}' 조건으로 자동매매 실행중` : status.message;
-  $("guide").hidden = status.hasKey;
-  setText("keyDir", state.keyDir);
 
   $("run").textContent = status.isRun ? "정지" : "시작";
   $("run").className = status.isRun ? "primary stop" : "primary";
@@ -183,6 +264,7 @@ function drawBans() {
 // [설정ID, 이름, 단위/선택지, 설명, 사용조건]
 const isTrailing = v => v.currentTab === 0, isStopLoss = v => v.currentTab === 1;
 const FIELDS = [
+  ["계좌", [["accountName", "계좌 이름", "text", "비워 두면 계좌번호 끝 4자리로 표시합니다."]]],
   ["자금", [
     ["vCapitalLimit", "사용할 최대 금액", "원", "모의계좌에 돈이 더 있어도 이 금액까지만 매수합니다. 0이면 제한하지 않습니다."],
     ["vTradeMaxCount", "최대 종목 수", "종목", "보유종목과 매수 진행중인 종목을 합친 수입니다."],
@@ -216,11 +298,12 @@ function buildSettings() {
       input = el("select", "", ...type.map(([value, text]) => new Option(text, JSON.stringify(value))));
     } else {
       input = el("input");
-      input.type = type === "check" ? "checkbox" : type === "time" ? "time" : "number";
+      input.type = { check: "checkbox", time: "time", text: "text" }[type] || "number";
+      if (type === "text") input.maxLength = 20;
       if (input.type === "number") input.step = "any";
     }
     input.id = "set-" + key;
-    const label = el("label", "", name + (typeof type === "string" && !["check", "time"].includes(type) ? ` (${type})` : ""));
+    const label = el("label", "", name + (typeof type === "string" && !["check", "time", "text"].includes(type) ? ` (${type})` : ""));
     label.htmlFor = input.id;
     const row = el("div", "field", label, input, hint ? el("p", "hint", hint) : null);
     inputs[key] = { input, type, use, row };
@@ -240,10 +323,13 @@ function updateFields() {
   }
 }
 
+let settingAccount = null;  // 설정창을 연 계좌
 $("openSettings").onclick = () => {
   if (!state) return;
+  settingAccount = { id: state.id, name: state.name };
+  setText("settingTitle", `설정 · ${state.name}`);
   for (const [key, { input, type }] of Object.entries(inputs)) {
-    const value = state.settings[key];
+    const value = key === "accountName" ? state.customName : state.settings[key];
     if (Array.isArray(type)) input.value = JSON.stringify(value);
     else if (type === "check") input.checked = value;
     else input.value = type === "time" ? value.slice(0, 2) + ":" + value.slice(2) : value;
@@ -257,9 +343,9 @@ $("settingForm").oninput = updateFields;
 $("settingForm").onsubmit = async event => {
   event.preventDefault();
   try {
-    await post("settings", readSettings());
+    await post("settings", { ...readSettings(), account: settingAccount.id });
     $("settings").close();
-    toast("설정을 저장하였습니다.");
+    toast(`${settingAccount.name}: 설정을 저장하였습니다.`);
   } catch (error) {
     // 설정ID 대신 화면에 표시한 이름으로 바꿔서 안내한다
     const [key, ...rest] = error.message.split(": ");
@@ -270,15 +356,23 @@ $("settingForm").onsubmit = async event => {
 $("run").onclick = event => (state.status.isRun ? action(event.target, "stop") : action(event.target, "start", { seq: $("condition").value }));
 $("reload").onclick = event => action(event.target, "conditions");
 $("unbanAll").onclick = event => action(event.target, "unban");
+$("stopAll").onclick = () => post("stopAll").catch(error => toast(error.message));
+$("openGuide").onclick = () => { isGuide = true; render(all); };
+$("closeGuide").onclick = () => { isGuide = false; render(all); };
 
 // ---------------------------------------------------------------- 연결
+let socket;
 function connect() {
-  const socket = new WebSocket(`ws://${location.host}/ws`);
+  socket = new WebSocket(`ws://${location.host}/ws`);
+  socket.onopen = () => socket.send(selected);
   socket.onmessage = event => render(JSON.parse(event.data));
   socket.onclose = () => {
-    $("status").className = "status bad";
-    $("status").lastElementChild.textContent = "프로그램이 실행되고 있지 않습니다. 다시 연결하고 있습니다.";
-    $("run").disabled = true;
+    $("server").hidden = false;
+    for (const id of ["server", "status"]) {
+      $(id).className = "status bad";
+      $(id).lastElementChild.textContent = "프로그램이 실행되고 있지 않습니다. 다시 연결하고 있습니다.";
+    }
+    for (const id of ["run", "stopAll"]) $(id).disabled = true;
     setTimeout(connect, 2000);
   };
 }

@@ -11,22 +11,23 @@ import sys
 import tempfile
 import webbrowser
 
-from aiohttp import web
+from aiohttp import WSMsgType, web
 
-from web.engine import TradeEngine
-from web.fake_kiwoom import FakeKiwoom
-from web.kiwoom_rest import KiwoomClient, KiwoomError, loadKeys
+from web.accounts import AccountManager
+from web.fake_kiwoom import DEMO_STOCKS, FakeKiwoom
+from web.kiwoom_rest import KiwoomClient, KiwoomError
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 KEY_DIR = os.path.join(BASE_DIR, "keys")
 DATA_DIR = os.path.join(BASE_DIR, "data")
 STATIC_DIR = os.path.join(BASE_DIR, "static")
+PORT = web.AppKey("port", int)
 
 
 # 다른 웹사이트가 브라우저를 통해 이 서버로 요청을 보내지 못하게 한다
 @web.middleware
 async def localOnly(request, handler):
-    hosts = ["127.0.0.1:{0}".format(request.app["port"]), "localhost:{0}".format(request.app["port"])]
+    hosts = ["127.0.0.1:{0}".format(request.app[PORT]), "localhost:{0}".format(request.app[PORT])]
     origin = request.headers.get("Origin")
     if request.host not in hosts or (origin is not None and origin not in ["http://" + host for host in hosts]):
         raise web.HTTPForbidden(text="이 PC에서만 접속할 수 있습니다.")
@@ -43,38 +44,55 @@ async def localOnly(request, handler):
 
 
 class WebApp:
-    def __init__(self, engine, port, isDemo):
-        self.engine = engine
+    def __init__(self, manager, port, isDemo):
+        self.manager = manager
         self.isDemo = isDemo
         self.app = web.Application(middlewares=[localOnly])
-        self.app["port"] = port
-        self.app.router.add_get("/", lambda request: self._index())
+        self.app[PORT] = port
+        self.app.router.add_get("/", self._index)
         self.app.router.add_get("/ws", self._socket)
         self.app.router.add_static("/static", STATIC_DIR)
         for name in ("start", "stop", "settings", "unban", "conditions"):
-            self.app.router.add_post("/api/" + name, self._action(getattr(self, "_" + name)))
+            self.app.router.add_post("/api/" + name, self._action(self._forAccount(getattr(self, "_" + name))))
+        self.app.router.add_post("/api/stopAll", self._action(lambda body: self.manager.stopAll()))
 
-    async def _index(self):
+    async def _index(self, request):
         return web.FileResponse(os.path.join(STATIC_DIR, "index.html"))
 
-    # 상태가 바뀐 경우에만 0.5초 간격으로 화면에 보낸다
+    # 모든 계좌의 요약과 선택한 계좌의 상세내용
+    def _state(self, accountId):
+        engines = self.manager.engines
+        engine = engines.get(accountId) or next(iter(engines.values()), None)
+        return {
+            "isDemo": self.isDemo, "keyDir": self.manager.keyDir, "notices": self.manager.notices,
+            "accounts": [row.getSummary() for row in engines.values()], "detail": engine.getState() if engine is not None else None,
+        }
+
+    # 상태가 바뀐 경우에만 0.5초 간격으로 화면에 보낸다. 화면에서는 보려는 계좌ID를 보낸다
     async def _socket(self, request):
-        ws = web.WebSocketResponse(heartbeat=20)
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=1024)
         await ws.prepare(request)
+        selected, isSelected = "", asyncio.Event()
 
         async def push():
             sent = None
             while True:
-                text = json.dumps({**self.engine.getState(), "isDemo": self.isDemo, "keyDir": KEY_DIR}, ensure_ascii=False)
+                isSelected.clear()
+                text = json.dumps(self._state(selected), ensure_ascii=False)
                 if text != sent:
                     await ws.send_str(text)
                     sent = text
-                await asyncio.sleep(0.5)
+                try:
+                    await asyncio.wait_for(isSelected.wait(), 0.5)
+                except asyncio.TimeoutError:
+                    pass
 
         task = asyncio.create_task(push())
         try:
-            async for _ in ws:
-                pass
+            async for msg in ws:
+                if msg.type == WSMsgType.TEXT:
+                    selected = msg.data
+                    isSelected.set()
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -93,72 +111,80 @@ class WebApp:
             return web.json_response({"ok": True})
         return run
 
-    async def _start(self, body):
-        await self.engine.start(body.get("seq", ""))
+    # 요청에 적힌 계좌에만 적용한다. 계좌가 없으면 다른 계좌로 대신하지 않고 거절한다
+    def _forAccount(self, handler):
+        async def run(body):
+            engine = self.manager.engines.get(str(body.pop("account", "")))
+            if engine is None:
+                raise ValueError("계좌를 찾을 수 없습니다. 화면에서 계좌를 다시 선택해 주세요.")
+            await handler(engine, body)
+        return run
 
-    async def _stop(self, body):
-        await self.engine.stop()
+    async def _start(self, engine, body):
+        await engine.start(body.get("seq", ""))
 
-    async def _settings(self, body):
-        self.engine.applySettings(body)
+    async def _stop(self, engine, body):
+        await engine.stop()
+
+    async def _settings(self, engine, body):
+        name = str(body.pop("accountName", engine.customName))
+        engine.appSettings.validate(body)  # 설정값이 잘못되었으면 이름도 바꾸지 않는다
+        self.manager.rename(engine, name)
+        engine.applySettings(body)
 
     # 재매수금지 해제(stockCode가 없으면 전체)
-    async def _unban(self, body):
+    async def _unban(self, engine, body):
         code = body.get("stockCode")
-        for row in list(self.engine.appSettings.orderList):
+        for row in list(engine.appSettings.orderList):
             if code is None or row[0] == code:
-                self.engine.unban(row[0])
-        self.engine.save()
+                engine.unban(row[0])
+        engine.save()
 
-    async def _conditions(self, body):
-        if self.engine.client is None:
-            raise ValueError("App Key를 먼저 넣어 주세요.")
-        await self.engine.refreshConditions()
+    async def _conditions(self, engine, body):
+        await engine.refreshConditions()
 
 
-# App Key 파일을 넣으면 프로그램을 다시 실행하지 않아도 연결한다
-async def connect(engine):
-    while True:
-        try:
-            keys = loadKeys(KEY_DIR)
-            if keys is not None:
-                await engine.open(KiwoomClient(keys))
-                return
-            engine.statusMessage = "App Key를 기다리고 있습니다."
-        except (ValueError, OSError) as e:
-            engine.statusMessage = str(e)
-        await asyncio.sleep(2)
+# 데모는 매번 새로운 가상 계좌 3개로 시작한다
+async def openDemo(manager, fakes):
+    for idx, stocks in enumerate(DEMO_STOCKS, 1):
+        fake = await FakeKiwoom(stocks, accountNo="810000{0:02d}11".format(idx), isAuto=True, tickSec=0.03, bias=0.77, flip=0.012).open()
+        fakes.append(fake)
+        manager.createClient = lambda key: KiwoomClient(key, fake.restUrl, fake.socketUrl, interval=0.05)
+        engine = await manager.add("demo{0}".format(idx), ("demo", "demo"))
+        engine.rename("데모 {0}".format(idx))
+        engine.applySettings({"vRunStartTime": "0000", "vRunEndTime": "2359", "vTradeMaxCount": 3})
 
 
 async def run(args):
-    fake = temp = None
-    if args.demo:  # 데모는 매번 새로운 가상 계좌로 시작한다
-        temp = tempfile.TemporaryDirectory(prefix="stock_demo_")
-        fake = await FakeKiwoom(isAuto=True, tickSec=0.03, bias=0.77, flip=0.012).open()
-    engine = TradeEngine(temp.name if temp else DATA_DIR)
+    temp, fakes = tempfile.TemporaryDirectory(prefix="stock_demo_") if args.demo else None, []
+    manager = AccountManager(KEY_DIR, temp.name if temp else DATA_DIR)
 
-    webApp = WebApp(engine, args.port, args.demo)
+    webApp = WebApp(manager, args.port, args.demo)
     runner = web.AppRunner(webApp.app, access_log=None, shutdown_timeout=1)
     await runner.setup()
+    scanTask = None
     try:
         await web.TCPSite(runner, "127.0.0.1", args.port).start()
         if args.demo:
-            engine.applySettings({"vRunStartTime": "0000", "vRunEndTime": "2359", "vTradeMaxCount": 3})
-            await engine.open(KiwoomClient(("demo", "demo"), fake.restUrl, fake.socketUrl, interval=0.05))
+            await openDemo(manager, fakes)
         else:
-            engine.spawn(connect(engine))
+            scanTask = asyncio.create_task(manager.run())
 
         url = "http://127.0.0.1:{0}".format(args.port)
         print("{0} 실행중: {1}".format("데모(가짜 시세)" if args.demo else "모의투자 자동매매", url))
-        print("이 창을 닫으면 자동매매도 멈춥니다. 종료: Ctrl+C", flush=True)
+        print("이 창을 닫으면 모든 계좌의 자동매매도 멈춥니다. 종료: Ctrl+C", flush=True)
         if not args.no_browser:
             webbrowser.open(url)
         await asyncio.Event().wait()
     finally:
         await runner.cleanup()
-        await engine.close()
-        if fake is not None:
+        if scanTask is not None:
+            scanTask.cancel()
+            await asyncio.gather(scanTask, return_exceptions=True)
+        await manager.close()
+        for fake in fakes:
             await fake.close()
+        if temp is not None:
             temp.cleanup()
 
 

@@ -1,7 +1,6 @@
 """키움 REST API 연결(모의투자 전용): 토큰, 호출한도, 조회/주문, 실시간 WebSocket"""
 import asyncio
 import datetime
-import glob
 import json
 import os
 import re
@@ -15,6 +14,7 @@ SOCKET_URL = "wss://mockapi.kiwoom.com:10000"
 ALLOW_HOSTS = ("mockapi.kiwoom.com", "127.0.0.1")  # 127.0.0.1은 데모/테스트용 가상 서버
 
 API_PATH = {
+    "ka00001": "/api/dostk/acnt",     # 계좌번호조회
     "kt00004": "/api/dostk/acnt",     # 계좌평가현황
     "kt00011": "/api/dostk/acnt",     # 증거금율별주문가능수량(미수불가주문가능금액)
     "ka10074": "/api/dostk/acnt",     # 일자별실현손익
@@ -43,19 +43,47 @@ class UncertainError(Exception):
     """서버가 요청을 처리했는지 알 수 없는 오류(응답시간 초과, 연결 끊김 등)"""
 
 
-# keys 폴더에 넣은 파일(계좌번호_appkey.txt, 계좌번호_appsecret.txt)에서 키를 읽는다
-def loadKeys(keyDir):
-    def read(pattern):
-        files = sorted(glob.glob(os.path.join(keyDir, pattern)))
-        if len(files) > 1:
-            raise ValueError("keys 폴더에 {0} 파일이 여러 개 있습니다. 모의투자용 1개만 남겨 주세요.".format(pattern))
-        if not files:
-            return ""
-        with open(files[0], encoding="utf-8-sig") as fileData:
-            return fileData.read().strip()
+KEY_FILE = re.compile(r"(app[ _-]?)?secret([ _-]?key)?|app[ _-]?key", re.IGNORECASE)
 
-    appKey, secretKey = read("*appkey*.txt"), read("*secret*.txt")
-    return (appKey, secretKey) if appKey and secretKey else None
+
+# keys 폴더의 파일을 계좌별로 묶는다(계좌번호_appkey.txt, 계좌번호_appsecret.txt)
+# 반환값: ({계좌ID: (appkey, appsecret)}, 사용할 수 없는 파일에 대한 안내)
+def loadKeys(keyDir):
+    pairs, notices = {}, []
+    for name in sorted(os.listdir(keyDir)):
+        stem, extension = os.path.splitext(name)
+        if extension.lower() != ".txt":
+            continue
+        match = KEY_FILE.search(stem)
+        if match is None:
+            notices.append("{0}: 파일 이름에 appkey 또는 appsecret이 없어 사용하지 않습니다.".format(name))
+            continue
+
+        with open(os.path.join(keyDir, name), "rb") as fileData:
+            text = fileData.read().decode("utf-8-sig", "replace").strip()
+        # 윈도우 폴더는 대소문자를 구분하지 않으므로 계좌ID도 구분하지 않는다
+        accountId = (stem[:match.start()] + stem[match.end():]).strip(" ._-").lower() or "default"
+        kind = "appsecret" if "secret" in match.group().lower() else "appkey"
+        pairs.setdefault(accountId, {}).setdefault(kind, []).append((name, text))
+
+    keys = {}
+    for accountId, files in pairs.items():
+        for kind in ("appkey", "appsecret"):
+            names = [name for name, _ in files.get(kind, [])]
+            if len(names) != 1:
+                notices.append("{0}: {1} 파일이 {2}.".format(accountId, kind, "여러 개입니다(" + ", ".join(names) + ")" if names else "없습니다"))
+                break
+            if not re.fullmatch(r"[\x21-\x7e]+", files[kind][0][1]):
+                notices.append("{0}: 키 내용이 비어 있거나 올바르지 않습니다.".format(names[0]))
+                break
+        else:
+            key = (files["appkey"][0][1], files["appsecret"][0][1])
+            same = [other for other, value in keys.items() if value[0] == key[0]]
+            if same:
+                notices.append("{0}: {1}과(와) 같은 App Key여서 사용하지 않습니다.".format(accountId, same[0]))
+            else:
+                keys[accountId] = key
+    return keys, notices
 
 
 class RateLimiter:
@@ -97,6 +125,7 @@ class KiwoomClient:
         self.closing = False
 
         # 엔진에서 연결하는 이벤트 함수
+        self.onLogin = None       # async: 실시간 서버에 로그인하기 전(접속하면 안 되는 계좌이면 KiwoomError)
         self.onConnect = None     # async: 로그인 완료
         self.onDisconnect = None  # 연결 종료
         self.onReal = None        # 실시간 데이터(type, item, values)
@@ -226,6 +255,7 @@ class KiwoomClient:
             connectTask = None
             try:
                 self.onStatus("모의투자 서버에 연결하고 있습니다.")
+                await self.onLogin()
                 token = await self.ensureToken()
                 async with self.session.ws_connect(self.socketUrl + self.socketPaths[0], max_msg_size=0) as ws:
                     await ws.send_str(json.dumps({"trnm": "LOGIN", "token": token}))

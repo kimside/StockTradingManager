@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import modules.strategy.InfiniteStrategy as strategyModule
 from modules.strategy.InfiniteStrategy import InfiniteStrategy
-from web.kiwoom_rest import KiwoomError, UncertainError, orderNo
+from web.kiwoom_rest import INVALID_TOKEN, RATE_LIMIT, KiwoomError, UncertainError, orderNo
 from web.store import AppSettings, JsonFile, Table
 
 # 전략이 매 틱마다 콘솔에 출력하는 안내는 사용하지 않는다(필요한 내용은 처리내역에 기록한다)
@@ -65,6 +65,12 @@ def priceTick(price):
     return 1000
 
 
+# 화면에는 계좌번호 전체 대신 끝 4자리만 표시한다(8자리 뒤의 2자리는 계좌 종류). 번호가 아니면 파일 이름을 그대로 쓴다
+def defaultName(accountId):
+    digits = accountId.replace("-", "")
+    return "계좌 " + digits[:8][-4:] if digits.isdigit() and len(digits) >= 8 else accountId
+
+
 class TradeEngine:
     # 모의투자 수수료(매수/매도 각 0.35%)와 세금(0.2%)
     buyTaxRate = 0.0035
@@ -77,8 +83,13 @@ class TradeEngine:
     BALANCE_SEC = 2       # 잔고 이벤트와 보유수량이 다를 때 기다리는 시간
     SETTLE_SEC = 0.3      # 잔고 조회 직후 늦게 도착하는 이벤트를 기다리는 시간
 
-    def __init__(self, dataDir):
+    def __init__(self, dataDir, accountId="default"):
         self.dataDir = dataDir
+        self.accountId = accountId
+        self.customName = ""  # 사용자가 정한 계좌 이름
+        self.accountNo = ""   # 이번 실행에서 확인한 계좌번호
+        self.savedNo = ""     # 저장된 매매상태의 계좌번호
+        self.claimAccount = lambda engine, accountNo: None  # 같은 계좌를 거래하는 다른 엔진이 있으면 그 이름을 반환한다
         self.client = None
         self.tasks = set()
 
@@ -115,7 +126,7 @@ class TradeEngine:
         self.connected = False
         self.subscribed = False
         self.ready = False     # 실시간 수신과 잔고 조회가 모두 끝나 매매할 수 있는 상태
-        self.statusMessage = "App Key를 기다리고 있습니다."
+        self.statusMessage = "연결을 준비하고 있습니다."
         self.syncEvent = asyncio.Event()
         self.realEvent = asyncio.Event()
         self.registered = set()
@@ -136,6 +147,18 @@ class TradeEngine:
         self.myStrategy = InfiniteStrategy(self)
         self.saveTime = 0
 
+    @property
+    def name(self):
+        return self.customName or defaultName(self.accountId)
+
+    def rename(self, name):
+        self.customName = name
+        self.save()
+
+    # 연결을 끊어도 되는 상태(매매하지 않고, 자동취소를 기다리는 주문도 없다)
+    def isIdle(self):
+        return not (self.myStrategy.isRun or self.runLock.locked() or self.inflight or self.twChejanStocks.rows)
+
     @staticmethod
     def _date():
         return datetime.date.today().isoformat()
@@ -150,6 +173,8 @@ class TradeEngine:
         state = self.stateFile.load()
         self.appSettings.myStrategy.update(state.get("myStrategy", {}))
         self.conditionName = state.get("conditionName", "")
+        self.customName = state.get("name", "")
+        self.savedNo = state.get("accountNo", "")
         if state.get("date") == self.today:  # 재매수금지 목록과 주문번호는 당일에만 유효하다
             self.appSettings.orderList.update((code, name) for code, name in state.get("orderList", []))
             self.orderTags.update(state.get("orderTags", {}))
@@ -163,6 +188,8 @@ class TradeEngine:
             "orderTags"    : self.orderTags,
             "myStrategy"   : self.appSettings.myStrategy,
             "conditionName": self.conditionName,
+            "name"         : self.customName,
+            "accountNo"    : self.savedNo,
         })
 
     def log(self, title, message, kind="info"):
@@ -263,6 +290,7 @@ class TradeEngine:
 
     async def open(self, client):
         self.client = client
+        client.onLogin = self._checkAccount
         client.onConnect = self._onConnect
         client.onDisconnect = self._onDisconnect
         client.onReal = self.onReal
@@ -290,6 +318,32 @@ class TradeEngine:
     def _onStatus(self, message):
         self.statusMessage = message
         self.log("연결", message)
+
+    # 키 파일의 이름과 관계없이 실제 계좌번호를 확인하여, 한 계좌를 두 번 거래하지 않게 한다
+    async def _checkAccount(self):
+        if self.accountNo:
+            return
+        accountNo = ""
+        try:
+            data, _ = await self.client.request("ka00001", {})
+            accountNo = str(data.get("acctNo") or "").strip()
+        except KiwoomError as e:
+            if e.code in (None, RATE_LIMIT, INVALID_TOKEN):
+                raise
+        if not accountNo:
+            self.log("연결", "서버에서 계좌번호를 확인하지 못해 키 파일 이름으로 구분합니다.", "error")
+
+        owner = self.claimAccount(self, accountNo or self.savedNo or self.accountId)
+        if owner is not None:
+            raise KiwoomError("'{0}'에서 이미 거래하는 계좌입니다. 키 파일을 확인해 주세요.".format(owner))
+        if accountNo and self.savedNo not in ("", accountNo):  # 같은 이름의 파일에 다른 계좌의 키를 넣은 경우
+            self.appSettings.orderList.clear()
+            self.appSettings.myStrategy.clear()
+            self.orderTags.clear()
+            self.log("연결", "키의 계좌가 바뀌어 이전 계좌의 매매상태를 비웠습니다. 설정은 그대로 사용합니다.")
+        self.savedNo = accountNo or self.savedNo
+        self.accountNo = accountNo or self.savedNo or self.accountId
+        self.save()
 
     async def _onConnect(self):
         self.connected = True
@@ -922,6 +976,24 @@ class TradeEngine:
     def _priceAt(self, averagePrice, rate):
         return averagePrice * (1 + self.buyTaxRate) * (1 + rate / 100) / (1 - self.sellTaxRate - self.taxRate)
 
+    # 계좌 목록에 표시할 요약
+    def getSummary(self):
+        rows = self.twMyStocks.rows.values()
+        buyAmount, nowAmount = sum(row["buyAmount"] for row in rows), sum(row["nowAmount"] for row in rows)
+        return {
+            "id"        : self.accountId,
+            "name"      : self.name,
+            "condition" : self.conditionName,
+            "status"    : {"connected": self.connected, "ready": self.ready, "message": self.statusMessage, "isRun": self.myStrategy.isRun},
+            "account"   : {
+                "cash": self.cash, "orderable": max(0, int(self.getAccountInfo()["vOrderableAmount"] - self.myStrategy.getBuyingAmount())),
+                "buyAmount": buyAmount, "nowAmount": nowAmount, "profit": nowAmount - buyAmount,
+                "profitRate": (nowAmount - buyAmount) / buyAmount * 100 if buyAmount else 0, "todayProfit": int(self.todayProfit),
+                "slotUsed": len(self.myStrategy.getTradeStocks()), "slotMax": self.appSettings.vTradeMaxCount,
+                "capitalLimit": self.appSettings.vCapitalLimit,
+            },
+        }
+
     def getState(self):
         s, isTrailing = self.appSettings, self.appSettings.currentTab == 0
         stocks = []
@@ -948,18 +1020,10 @@ class TradeEngine:
             cons.append({**row, "stockName": self.stockNames.get(code, ""), "momentCount": len(moment.get("momentList", [])),
                          "momentStrength": moment.get("momentStrength", 0), "momentSell": moment.get("momentSell", 0)})
 
-        buyAmount, nowAmount = sum(row["buyAmount"] for row in stocks), sum(row["nowAmount"] for row in stocks)
         return {
-            "status"    : {"hasKey": self.client is not None, "connected": self.connected, "ready": self.ready,
-                           "message": self.statusMessage, "isRun": self.myStrategy.isRun},
-            "account"   : {
-                "cash": self.cash, "orderable": max(0, int(self.getAccountInfo()["vOrderableAmount"] - self.myStrategy.getBuyingAmount())),
-                "buyAmount": buyAmount, "nowAmount": nowAmount, "profit": nowAmount - buyAmount,
-                "profitRate": (nowAmount - buyAmount) / buyAmount * 100 if buyAmount else 0, "todayProfit": int(self.todayProfit),
-                "slotUsed": len(self.myStrategy.getTradeStocks()), "slotMax": s.vTradeMaxCount,
-            },
+            **self.getSummary(),
+            "customName": self.customName,
             "conditions": self.conditions,
-            "condition" : self.conditionName,
             "stocks"    : stocks,
             "orders"    : orders,
             "conStocks" : cons,

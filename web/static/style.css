@@ -31,18 +31,35 @@ button.stop { background: var(--bad); border-color: var(--bad); color: #fff; }
 button.small { min-height: 26px; padding: 0 8px; font-size: 12px; margin-left: auto; font-weight: 400; }
 :focus-visible { outline: 2px solid var(--downMark); outline-offset: 2px; }
 
-header { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 10px 20px; background: var(--surface); border-bottom: 1px solid var(--line); }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 10px 20px; background: var(--surface); border-bottom: 1px solid var(--line); }
 .brand { display: flex; align-items: center; gap: 8px; }
 .badge { border: 1px solid var(--ink2); border-radius: 4px; padding: 0 6px; font-size: 12px; }
 .badge.demo { background: var(--warn); border-color: var(--warn); color: #191919; font-weight: 600; }
 .status { display: flex; align-items: center; gap: 6px; flex: 1 1 220px; color: var(--ink2); font-size: 13px; }
 .status i { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }
-.status.ok i { background: var(--good); } .status.bad i { background: var(--bad); }
+.status.ok i { background: var(--good); } .status.bad i { background: var(--bad); } .status.off i { background: var(--ink2); }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; }
 #condition { max-width: 220px; }
 
 main { max-width: 1280px; margin: 0 auto; padding: 16px 20px 40px; display: grid; gap: 12px; }
 .panel, .kpi { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; min-width: 0; }
+.detail { display: grid; gap: 12px; min-width: 0; }
+.bar { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 10px 16px; }
+.bar h2 { margin: 0; font-size: 17px; overflow-wrap: anywhere; }
+.notices { margin: 0; list-style: none; font-size: 13px; border-color: var(--warn); }
+.notices li::before { content: "⚠ "; }
+
+.accounts { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+.total, .account { display: flex; flex-direction: column; align-items: stretch; text-align: left; padding: 12px 16px; border-radius: 8px; min-width: 0; }
+.total { border: 1px solid transparent; }
+.account { white-space: normal; border: 1px solid var(--line); }
+.account[aria-current=true] { border-color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink); }
+.account .name { display: flex; align-items: center; gap: 8px; }
+.account .name b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account .name .status { flex: none; margin-left: auto; font-size: 12px; }
+.accounts strong { font-size: 19px; line-height: 1.35; }
+.accounts em, .total span { color: var(--ink2); font-style: normal; font-size: 12px; }
+.accounts em .up { color: var(--up); } .accounts em .down { color: var(--down); }
 .guide ol { padding-left: 20px; margin-bottom: 10px; }
 .guide code { display: block; padding: 8px 10px; background: var(--bg); border-radius: 6px; margin-bottom: 8px; word-break: break-all; user-select: all; }
 a { color: var(--down); }
@@ -99,7 +116,8 @@ legend { float: left; font-weight: 600; margin-bottom: 4px; }
 }
 @media (max-width: 520px) {
   header, main { padding-left: 12px; padding-right: 12px; }
-  header { position: static; }
+  .bar { position: static; }
+  .accounts { grid-template-columns: 1fr; gap: 8px; }
   .actions { width: 100%; } #condition { flex: 1 1 100%; max-width: none; } .actions button { flex: 1; }
   .stock { grid-template-columns: 1fr 1fr; gap: 6px 12px; } .stock > .right { text-align: right; }
   .field { grid-template-columns: 1fr 130px; }

@@ -1,6 +1,6 @@
 """임의의 시세와 서버 오류를 섞어, 매매규칙과 잔고가 항상 맞는지 확인한다
 
-실행: python -m web.tests.fuzz --seed 1 --seconds 40 --faults all
+실행: python -m web.tests.fuzz --seed 1 --seconds 40 --faults all --accounts 3
 """
 import argparse
 import asyncio
@@ -18,19 +18,24 @@ FAULTS = {
 FAULTS["all"] = {**FAULTS["order"], **FAULTS["network"], "noFill": 0.5, "partial": 0.5}
 
 
+# 계좌마다 설정, 시세, 오류가 모두 다르다. 한 프로그램에서 동시에 실행해도 서로 영향을 주지 않아야 한다
 async def main(args):
-    rand = random.Random(args.seed)
+    TradeEngine.SYNC_SEC = 5
+    return max(await asyncio.gather(*(runAccount(args, args.seed + idx) for idx in range(args.accounts))))
+
+
+async def runAccount(args, seed):
+    rand = random.Random(seed)
     limit, maxCount = rand.choice((300000, 1200000, 5000000)), rand.choice((2, 4, 8))
     stocks = {str(100000 + idx): ("가상{0:02d}".format(idx), int(10 ** rand.uniform(2.7, 4.9))) for idx in range(24)}
     settings = {
         "vCapitalLimit": limit, "vTradeMaxCount": maxCount, "vBuyAmountValue": rand.choice((30000, 50000)),
-        "vOrderCancelSec": 3, "currentTab": args.seed % 2, "vBuyRate": rand.random() < 0.3,
+        "vOrderCancelSec": 3, "currentTab": seed % 2, "vBuyRate": rand.random() < 0.3,
         "vtsTargetLoss": rand.choice((-10, -4)), "vslTargetLoss": rand.choice((-10, -4)),
     }
     problems, maxSlots = [], 0
-    async with Bench(stocks=stocks, seed=args.seed, cash=limit * 2, faults=dict(FAULTS[args.faults]), isAuto=True, tickSec=0.005, stepRate=0.004, flip=0.015, bias=0.77,
+    async with Bench(stocks=stocks, seed=seed, cash=limit * 2, faults=dict(FAULTS[args.faults]), isAuto=True, tickSec=0.005, stepRate=0.004, flip=0.015, bias=0.77,
                      cancelMode=rand.choice(("confirm", "echo", "silent")), settings=settings) as b:
-        TradeEngine.SYNC_SEC = 5
         b.engine.myStrategy.REJECT_WAIT_SEC = 1
         await b.engine.start("0")
         for second in range(args.seconds * 10):
@@ -63,7 +68,7 @@ async def main(args):
         buys = [row for row in b.server.trades if row["side"] == 1]
         sells = [row for row in b.server.trades if row["side"] == 2]
         print("{0} seed {1:<3} {2:<7} 한도 {3:>9,} 종목 {4}/{5} 매수체결 {6:>3} 매도체결 {7:>3} 최저순수익 {8} 실현손익 {9:>9,.0f} 취소확인 {10}".format(
-            "실패" if problems else "정상", args.seed, args.faults, limit, maxSlots, maxCount, len(buys), len(sells),
+            "실패" if problems else "정상", seed, args.faults, limit, maxSlots, maxCount, len(buys), len(sells),
             "{0:.3f}%".format(min(row["net"] for row in sells)) if sells else "-", b.server.profit, b.server.cancelMode))
         for text in list(dict.fromkeys(problems))[:15]:
             print("   -", text)
@@ -74,5 +79,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--seconds", type=int, default=40)
+    parser.add_argument("--accounts", type=int, default=1)
     parser.add_argument("--faults", choices=FAULTS, default="all")
     sys.exit(asyncio.run(main(parser.parse_args())))

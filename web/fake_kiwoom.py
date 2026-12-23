@@ -16,6 +16,14 @@ STOCKS = {
     "100010": ("가상전자", 71200), "100020": ("가상바이오", 23450), "100030": ("가상화학", 8730), "100040": ("가상조선", 15220),
     "100050": ("가상건설", 4125), "100060": ("가상통신", 33600), "100070": ("가상게임", 12350), "100080": ("가상식품", 1874),
 }
+# 데모의 계좌별 종목
+DEMO_STOCKS = [STOCKS, {
+    "200010": ("모의반도체", 48300), "200020": ("모의제약", 9120), "200030": ("모의에너지", 27850), "200040": ("모의항공", 6340),
+    "200050": ("모의물류", 13700), "200060": ("모의소재", 3215),
+}, {
+    "300010": ("예시로봇", 18640), "300020": ("예시금융", 41250), "300030": ("예시미디어", 5480), "300040": ("예시기계", 11930),
+    "300050": ("예시유통", 2365), "300060": ("예시보안", 7790),
+}]
 
 
 def fee(amount, rate):
@@ -24,7 +32,9 @@ def fee(amount, rate):
 
 class FakeKiwoom:
     # faults: 오류상황별 발생확률(0~1)
-    def __init__(self, stocks=None, cash=10000000, seed=None, faults=None, cancelMode="confirm", isAuto=False, tickSec=0.02, stepRate=0.0025, flip=0.008, bias=0.85):
+    def __init__(self, stocks=None, cash=10000000, seed=None, faults=None, cancelMode="confirm", isAuto=False, tickSec=0.02, stepRate=0.0025, flip=0.008, bias=0.85, accountNo="8100000011", appKey="demo"):
+        self.accountNo = accountNo
+        self.appKey = appKey
         self.random = random.Random(seed)
         self.stocks = stocks or STOCKS
         self.price = {code: price for code, (name, price) in self.stocks.items()}
@@ -93,7 +103,7 @@ class FakeKiwoom:
 
     async def _token(self, request):
         body = await request.json()
-        if body.get("appkey") != "demo" or body.get("grant_type") != "client_credentials":
+        if body.get("appkey") != self.appKey or body.get("grant_type") != "client_credentials":
             return web.json_response({"return_code": 3, "return_msg": "인증에 실패했습니다[8001:App Key와 Secret Key 검증에 실패했습니다]"})
         token = "token{0}".format(self.random.random())
         self.tokens.add(token)
@@ -132,6 +142,9 @@ class FakeKiwoom:
                                  headers={"cont-yn": "N", "next-key": ""})
 
     # ------------------------------------------------------------------ 조회
+    def _ka00001(self, body):
+        return {"acctNo": self.accountNo}
+
     def _kt00004(self, body):
         return {"stk_acnt_evlt_prst": [{
             "stk_cd": "A" + code, "stk_nm": self.stocks[code][0], "rmnd_qty": str(count).zfill(12),

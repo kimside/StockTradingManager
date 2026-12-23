@@ -10,27 +10,43 @@
 <body>
 <header>
   <div class="brand"><h1>자동매매</h1><span id="mode" class="badge">모의투자</span></div>
-  <p id="status" class="status" role="status"><i></i><span>연결 중입니다.</span></p>
+  <p id="server" class="status bad" role="status"><i></i><span>연결 중입니다.</span></p>
   <div class="actions">
-    <label for="condition" class="hidden">조건식</label>
-    <select id="condition"></select>
-    <button id="reload" type="button" title="영웅문에서 저장한 조건식을 다시 불러옵니다">조건식 새로고침</button>
-    <button id="openSettings" type="button">설정</button>
-    <button id="run" type="button" class="primary" disabled>시작</button>
+    <button id="openGuide" type="button">계좌 추가</button>
+    <button id="stopAll" type="button">모두 정지</button>
   </div>
 </header>
 
 <main>
+  <ul id="notices" class="panel notices" role="status" hidden></ul>
+
   <section id="guide" class="panel guide" hidden>
-    <h2>모의투자 App Key를 넣어 주세요</h2>
+    <h2>모의투자 App Key를 넣어 주세요<button id="closeGuide" type="button" class="small">닫기</button></h2>
     <ol>
       <li><a href="https://openapi.kiwoom.com" target="_blank" rel="noopener">키움 REST API</a>에서 사용 신청을 하고, 이 PC의 IP를 등록합니다.</li>
-      <li><b>모의투자</b>용 App Key를 발급받아 키 파일 2개(appkey, secretkey)를 내려받습니다.</li>
-      <li>두 파일을 아래 폴더에 넣으면 자동으로 연결됩니다.</li>
+      <li>거래할 <b>모의투자</b> 계좌를 등록하고, 계좌마다 키 파일 2개(계좌번호_appkey.txt, 계좌번호_appsecret.txt)를 내려받습니다.</li>
+      <li>받은 파일을 이름 그대로 아래 폴더에 넣으면 자동으로 연결됩니다. 계좌가 3개이면 파일은 6개입니다.</li>
       <li>영웅문4에서 만든 조건식을 고르고 [시작]을 누릅니다.</li>
     </ol>
     <code id="keyDir"></code>
     <p class="hint">실전투자 키는 사용할 수 없습니다. 키는 이 PC에만 있고 브라우저로 전송되지 않습니다.</p>
+  </section>
+
+  <nav id="accounts" class="accounts" aria-label="계좌 선택" hidden>
+    <div class="total"><span>전체 평가손익</span><strong id="tProfit">-</strong><em id="tToday"></em><em id="tBuy"></em></div>
+  </nav>
+
+  <div id="detail" class="detail" hidden>
+  <section class="panel bar" aria-label="선택한 계좌">
+    <h2 id="accountName"></h2>
+    <p id="status" class="status" role="status"><i></i><span></span></p>
+    <div class="actions">
+      <label for="condition" class="hidden">조건식</label>
+      <select id="condition"></select>
+      <button id="reload" type="button" title="영웅문에서 저장한 조건식을 다시 불러옵니다">조건식 새로고침</button>
+      <button id="openSettings" type="button">설정</button>
+      <button id="run" type="button" class="primary" disabled>시작</button>
+    </div>
   </section>
 
   <section class="kpis" aria-label="계좌 요약">
@@ -68,11 +84,12 @@
     </section>
     </div>
   </div>
+  </div>
 </main>
 
 <dialog id="settings">
   <form id="settingForm" novalidate>
-    <h2>설정</h2>
+    <h2 id="settingTitle">설정</h2>
     <p class="hint">손절하지 않습니다. 모든 매도는 수수료와 세금을 뺀 순수익이 1.5% 이상일 때만 주문합니다.</p>
     <div id="fields"></div>
     <p id="settingError" class="error" role="alert"></p>
