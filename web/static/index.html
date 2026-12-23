@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>모의투자 자동매매</title>
+<link rel="icon" href="/static/icon.svg">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="brand"><h1>자동매매</h1><span id="mode" class="badge">모의투자</span></div>
+  <p id="status" class="status" role="status"><i></i><span>연결 중입니다.</span></p>
+  <div class="actions">
+    <label for="condition" class="hidden">조건식</label>
+    <select id="condition"></select>
+    <button id="reload" type="button" title="영웅문에서 저장한 조건식을 다시 불러옵니다">조건식 새로고침</button>
+    <button id="openSettings" type="button">설정</button>
+    <button id="run" type="button" class="primary" disabled>시작</button>
+  </div>
+</header>
+
+<main>
+  <section id="guide" class="panel guide" hidden>
+    <h2>모의투자 App Key를 넣어 주세요</h2>
+    <ol>
+      <li><a href="https://openapi.kiwoom.com" target="_blank" rel="noopener">키움 REST API</a>에서 사용 신청을 하고, 이 PC의 IP를 등록합니다.</li>
+      <li><b>모의투자</b>용 App Key를 발급받아 키 파일 2개(appkey, secretkey)를 내려받습니다.</li>
+      <li>두 파일을 아래 폴더에 넣으면 자동으로 연결됩니다.</li>
+      <li>영웅문4에서 만든 조건식을 고르고 [시작]을 누릅니다.</li>
+    </ol>
+    <code id="keyDir"></code>
+    <p class="hint">실전투자 키는 사용할 수 없습니다. 키는 이 PC에만 있고 브라우저로 전송되지 않습니다.</p>
+  </section>
+
+  <section class="kpis" aria-label="계좌 요약">
+    <div class="kpi lead"><span>평가손익</span><strong id="kProfit">-</strong><em id="kProfitRate"></em></div>
+    <div class="kpi"><span>오늘 실현손익</span><strong id="kToday">-</strong></div>
+    <div class="kpi"><span>주문가능금액</span><strong id="kOrderable">-</strong><em id="kCash"></em></div>
+    <div class="kpi"><span>매입금액</span><strong id="kBuy">-</strong><em id="kNow"></em></div>
+    <div class="kpi"><span>종목 수</span><strong id="kSlot">-</strong><em>보유 + 매수 진행중</em></div>
+  </section>
+
+  <section class="panel">
+    <h2>보유종목 <small id="stockHint"></small></h2>
+    <div id="stocks" class="stocks"></div>
+  </section>
+
+  <div class="columns">
+    <div>
+    <section class="panel">
+      <h2>미체결 주문 <small id="orderCount"></small></h2>
+      <div class="scroll"><table id="orders"></table></div>
+    </section>
+    <section class="panel">
+      <h2>처리내역</h2>
+      <div id="logs" class="scroll logs"></div>
+    </section>
+    </div>
+    <div>
+    <section class="panel">
+      <h2>조건검색 종목 <small id="conCount"></small></h2>
+      <div class="scroll"><table id="cons"></table></div>
+    </section>
+    <section class="panel">
+      <h2>오늘 재매수금지 <small id="banCount"></small><button id="unbanAll" type="button" class="small">전체 해제</button></h2>
+      <div id="bans" class="scroll chips"></div>
+    </section>
+    </div>
+  </div>
+</main>
+
+<dialog id="settings">
+  <form id="settingForm" novalidate>
+    <h2>설정</h2>
+    <p class="hint">손절하지 않습니다. 모든 매도는 수수료와 세금을 뺀 순수익이 1.5% 이상일 때만 주문합니다.</p>
+    <div id="fields"></div>
+    <p id="settingError" class="error" role="alert"></p>
+    <div class="buttons"><button type="button" id="closeSettings">닫기</button><button type="submit" class="primary">저장</button></div>
+  </form>
+</dialog>
+<div id="toast" role="alert" hidden></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

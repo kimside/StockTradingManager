@@ -1,0 +1,969 @@
+"""자동매매 엔진: 기존 매매전략(InfiniteStrategy)을 키움 REST API(모의투자)에 연결한다
+
+전략 코드는 PyQt 버전과 같은 파일을 그대로 사용하고, 이 엔진이 메인화면(parent) 역할을 대신한다.
+보유수량은 주문번호별 누적체결량의 차이로만 바꾸므로, 같은 이벤트를 두 번 받거나 순서가 바뀌어도 결과가 같다.
+"""
+import asyncio
+import collections
+import datetime
+import math
+import os
+import time
+import traceback
+from types import SimpleNamespace
+
+import modules.strategy.InfiniteStrategy as strategyModule
+from modules.strategy.InfiniteStrategy import InfiniteStrategy
+from web.kiwoom_rest import KiwoomError, UncertainError, orderNo
+from web.store import AppSettings, JsonFile, Table
+
+# 전략이 매 틱마다 콘솔에 출력하는 안내는 사용하지 않는다(필요한 내용은 처리내역에 기록한다)
+strategyModule.print = lambda *args, **kwargs: None
+
+# 화면번호: REST API에는 화면번호가 없어, 주문번호별로 직접 보관한다
+SCREEN_NAME = {
+    "3001": "신규매수", "3011": "추가매수", "3012": "분할매도", "3013": "수익보존 매도", "3015": "수익 전량매도",
+    "3016": "추가매수 반등 매도", "3021": "추가매수", "3022": "수익달성 매도",
+}
+# 주문이 취소되면 되돌려야 하는 전략 횟수
+COUNT_KEY = {
+    "3011": "tsAddBuy", "3021": "slAddBuy",
+    "3012": "tsDivSell", "3013": "tsDivSell", "3015": "tsDivSell", "3016": "tsDivSell", "3022": "slDivSell",
+}
+SIDE_NAME = {1: "매수", 2: "매도", 3: "매수취소", 4: "매도취소"}
+MARKET_STATE = {
+    "0": "장시작전", "2": "장마감전 동시호가", "3": "장시작", "4": "장종료 예상지수종료", "8": "장마감", "9": "장종료",
+    "a": "시간외 종가매매 시작", "b": "시간외 종가매매 종료", "c": "시간외 단일가 시작", "d": "시간외 단일가 종료",
+}
+MAX_REAL_STOCKS = 180  # 실시간 등록 한도(200종목)보다 여유있게 사용한다
+
+
+def toInt(value):
+    try:
+        return int(float(str(value).replace(",", "").strip() or 0))
+    except ValueError:
+        return 0
+
+
+def toFloat(value):
+    try:
+        return float(str(value).replace(",", "").strip() or 0)
+    except ValueError:
+        return 0.0
+
+
+# A005930, 005930_AL -> 005930
+def stockCode(value):
+    return str(value or "").strip().split("_")[0][-6:]
+
+
+# 호가단위(화면에 표시하는 예상가격 계산용)
+def priceTick(price):
+    for limit, tick in ((2000, 1), (5000, 5), (20000, 10), (50000, 50), (200000, 100), (500000, 500)):
+        if price < limit:
+            return tick
+    return 1000
+
+
+class TradeEngine:
+    # 모의투자 수수료(매수/매도 각 0.35%)와 세금(0.2%)
+    buyTaxRate = 0.0035
+    sellTaxRate = 0.0035
+    taxRate = 0.002
+
+    SYNC_SEC = 60         # 서버 잔고와 정기적으로 맞추는 간격
+    UNCERTAIN_SEC = 3     # 응답을 받지 못한 주문이 서버에 반영될 때까지 기다리는 시간
+    CONFIRM_SEC = 5       # 취소 확인을 기다리는 시간
+    BALANCE_SEC = 2       # 잔고 이벤트와 보유수량이 다를 때 기다리는 시간
+    SETTLE_SEC = 0.3      # 잔고 조회 직후 늦게 도착하는 이벤트를 기다리는 시간
+
+    def __init__(self, dataDir):
+        self.dataDir = dataDir
+        self.client = None
+        self.tasks = set()
+
+        self.twMyStocks = Table("stockCode", {
+            "stockCode": str, "stockName": str, "averagePrice": int, "nowPrice": int, "breakEvenPrice": int, "profit": int,
+            "profitRate": float, "buyAmount": int, "nowAmount": int, "totalTax": int, "stockCount": int, "reminingCount": int,
+        })
+        self.twChejanStocks = Table("orderNo", {
+            "chejanTime": str, "orderNo": str, "hogaGb": str, "stockCode": str, "stockName": str, "orderStatus": str,
+            "nowPrice": int, "orderPrice": int, "orderCount": int, "chejanCount": int, "missCount": int,
+            "oriOrderNo": str, "screenNo": str, "isCancel": bool, "recvTime": float,
+        })
+        self.conStocks = {}   # 조건검색 종목(편입된 순서)
+        self.stockNames = {}  # 종목코드별 종목명, 이름을 확인한 종목만 매매한다
+        self.basePrice = {}   # 종목코드별 기준가
+
+        # 계좌
+        self.cash = 0         # 주문가능금액(진행중인 매수주문 금액을 빼기 전)
+        self.todayProfit = 0  # 당일 실현손익
+        self.gbMyAccount = SimpleNamespace(
+            uValue1=SimpleNamespace(currentData=lambda: ""), getAccountInfo=self.getAccountInfo,
+        )
+
+        # 주문
+        self.inflight = []     # 서버로 보냈지만 결과를 모르는 주문
+        self.orderTags = {}    # 주문번호별 화면번호(당일)
+        self.closed = {}       # 끝난 주문번호별 체결수량(늦게 도착한 이벤트 확인용)
+        self.heldEvents = {}   # 주문응답보다 먼저 도착한 이벤트
+        self.cancelCheck = {}  # 취소 확인을 기다리는 원주문번호와 기한
+        self.balance = {}      # 마지막 잔고 이벤트(수량, 평단가, 확인기한)
+        self.seq = 0           # 주문/체결이 있을 때마다 증가(조회한 잔고가 최신인지 확인용)
+
+        # 연결상태
+        self.connected = False
+        self.subscribed = False
+        self.ready = False     # 실시간 수신과 잔고 조회가 모두 끝나 매매할 수 있는 상태
+        self.statusMessage = "App Key를 기다리고 있습니다."
+        self.syncEvent = asyncio.Event()
+        self.realEvent = asyncio.Event()
+        self.registered = set()
+        self.conditions = []
+        self.conditionSeq = ""
+        self.conditionName = ""
+        self.runLock = asyncio.Lock()
+
+        self.logs = collections.deque(maxlen=300)
+        self.logId = 0
+
+        # 저장된 설정과 매매상태
+        self.stateFile = JsonFile(os.path.join(dataDir, "state.json"))
+        self.settingFile = JsonFile(os.path.join(dataDir, "settings.json"))
+        self.appSettings = AppSettings()
+        self.today = self._date()
+        self._load()
+        self.myStrategy = InfiniteStrategy(self)
+        self.saveTime = 0
+
+    @staticmethod
+    def _date():
+        return datetime.date.today().isoformat()
+
+    # ------------------------------------------------------------------ 저장/기록
+    def _load(self):
+        try:
+            self.appSettings.apply(self.settingFile.load())
+        except (ValueError, AttributeError) as e:
+            self.log("설정", "저장된 설정을 읽을 수 없어 기본값을 사용합니다.({0})".format(e), "error")
+
+        state = self.stateFile.load()
+        self.appSettings.myStrategy.update(state.get("myStrategy", {}))
+        self.conditionName = state.get("conditionName", "")
+        if state.get("date") == self.today:  # 재매수금지 목록과 주문번호는 당일에만 유효하다
+            self.appSettings.orderList.update((code, name) for code, name in state.get("orderList", []))
+            self.orderTags.update(state.get("orderTags", {}))
+
+    def save(self):
+        self.saveTime = time.monotonic()
+        self.settingFile.save(self.appSettings.toDict())
+        self.stateFile.save({
+            "date"         : self.today,
+            "orderList"    : sorted(list(row) for row in self.appSettings.orderList),
+            "orderTags"    : self.orderTags,
+            "myStrategy"   : self.appSettings.myStrategy,
+            "conditionName": self.conditionName,
+        })
+
+    def log(self, title, message, kind="info"):
+        now = datetime.datetime.now()
+        if self.logs and self.logs[-1]["title"] == title and self.logs[-1]["message"] == message:
+            self.logs[-1].update({"time": now.strftime("%H:%M:%S"), "repeat": self.logs[-1]["repeat"] + 1})
+            return
+
+        self.logId += 1
+        self.logs.append({
+            "id": self.logId, "time": now.strftime("%H:%M:%S"), "title": title, "message": message, "kind": kind, "repeat": 1,
+        })
+        logDir = os.path.join(self.dataDir, "log")
+        os.makedirs(logDir, exist_ok=True)
+        with open(os.path.join(logDir, now.strftime("%Y%m%d") + ".log"), "a", encoding="utf-8") as fileData:
+            fileData.write("[{0}] {1}, {2}\n".format(now, title, message))
+
+    # 전략에서 사용하는 안내 함수
+    def addConsoleSlot(self, obj):
+        self.log(obj.get("sRQName") or "시스템", obj["sMsg"])
+
+    def logError(self, title):
+        self.log(title, "처리 중 오류가 발생하였습니다.\n{0}".format(traceback.format_exc()), "error")
+
+    # ------------------------------------------------------------------ 계좌 계산
+    # main.py의 calcStock과 같은 계산식
+    def calcStock(self, stockInfo):
+        averagePrice = float(stockInfo["averagePrice"])
+        nowPrice = float(stockInfo["nowPrice"])
+        stockCount = int(stockInfo["stockCount"])
+        buyAmount = averagePrice * stockCount
+        nowAmount = nowPrice * stockCount
+        buyTax = int(buyAmount * self.buyTaxRate / 10) * 10
+        sellTax = int(nowAmount * self.sellTaxRate / 10) * 10
+        tax = int(nowAmount * self.taxRate)
+
+        buyAmount = buyAmount + buyTax
+        nowAmount = nowAmount - sellTax - tax
+        return {
+            "stockCode"     : stockInfo["stockCode"][-6:],
+            "stockName"     : stockInfo["stockName"],
+            "averagePrice"  : int(averagePrice),
+            "nowPrice"      : int(nowPrice),
+            "breakEvenPrice": int(averagePrice + int((buyTax + sellTax + tax) / stockCount)),
+            "profit"        : nowAmount - buyAmount,
+            "profitRate"    : round((nowAmount - buyAmount) / buyAmount * 100, 2) if buyAmount > 0 else 0,
+            "buyAmount"     : buyAmount,
+            "nowAmount"     : nowAmount,
+            "totalTax"      : buyTax + sellTax + tax,
+            "stockCount"    : stockCount,
+            "reminingCount" : stockInfo["reminingCount"],
+        }
+
+    # 자본금 한도를 설정했다면, 계좌에 돈이 더 있어도 한도까지만 사용한다
+    def getAccountInfo(self):
+        amount = self.cash
+        if self.appSettings.vCapitalLimit > 0:
+            amount = min(amount, self.appSettings.vCapitalLimit - sum(self.twMyStocks.getColumnDatas("buyAmount")))
+        return {"vOrderableAmount": amount, "vTotalNowAmount": sum(self.twMyStocks.getColumnDatas("nowAmount"))}
+
+    # 매도가능수량 = 보유수량 - 미체결 매도수량 - 접수대기 매도수량
+    def refreshRemaining(self, code):
+        stock = self.twMyStocks.rows.get(code)
+        if stock is not None:
+            selling = sum(row["missCount"] for row in self.twChejanStocks.rows.values()
+                          if row["stockCode"] == code and row["hogaGb"] == "-매도")
+            selling += self.myStrategy.orderInfo.get((code, 2), {"nQty": 0})["nQty"]
+            stock["reminingCount"] = max(0, stock["stockCount"] - selling)
+
+    def setStock(self, code, averagePrice, nowPrice, stockCount):
+        self.twMyStocks.addRows(self.calcStock({
+            "stockCode": code, "stockName": self.stockNames.get(code, code), "averagePrice": averagePrice,
+            "nowPrice": nowPrice, "stockCount": stockCount, "reminingCount": 0,
+        }))
+        self.refreshRemaining(code)
+
+    def setName(self, code, name):
+        name = str(name or "").strip()
+        if name:
+            self.stockNames.setdefault(code, name)
+
+    def unban(self, code):
+        for row in [row for row in self.appSettings.orderList if row[0] == code]:
+            self.appSettings.orderList.discard(row)
+
+    # ------------------------------------------------------------------ 시작/종료
+    def spawn(self, coroutine):
+        async def run():
+            try:
+                await coroutine
+            except Exception:
+                self.logError("시스템")
+
+        task = asyncio.create_task(run())
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return task
+
+    async def open(self, client):
+        self.client = client
+        client.onConnect = self._onConnect
+        client.onDisconnect = self._onDisconnect
+        client.onReal = self.onReal
+        client.onStatus = self._onStatus
+        await client.open()
+        for coroutine in (client.run(), self._syncLoop(), self._realLoop(), self._timerLoop()):
+            self.spawn(coroutine)
+
+    async def close(self):
+        self.myStrategy.isRun = False
+        self.save()
+        # 전송중인 주문의 결과(주문번호)를 받아서 저장한 뒤에 종료한다
+        for _ in range(50):
+            if not self.inflight:
+                break
+            await asyncio.sleep(0.1)
+        tasks = list(self.tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if self.client is not None:
+            await self.client.close()
+        self.save()
+
+    def _onStatus(self, message):
+        self.statusMessage = message
+        self.log("연결", message)
+
+    async def _onConnect(self):
+        self.connected = True
+        self._onStatus("모의투자 서버에 연결되었습니다.")
+        try:
+            while True:
+                try:
+                    # 주문체결, 잔고, 장운영시간. 체결을 놓치지 않도록 잔고 조회보다 먼저 등록한다
+                    await self.client.call({"trnm": "REG", "grp_no": "1", "refresh": "1",
+                                            "data": [{"item": [""], "type": ["00", "04", "0s"]}]})
+                    break
+                except KiwoomError as e:
+                    self.log("연결", "실시간 등록 실패: {0}".format(e), "error")
+                    await asyncio.sleep(5)
+            self.subscribed = True
+            self.requestSync()
+            self.realEvent.set()
+
+            try:
+                await self.refreshConditions()
+            except KiwoomError as e:
+                self.log("조건검색", "조건식 목록을 불러오지 못했습니다: {0}".format(e), "error")
+
+            # 매매중에 연결이 끊어졌던 경우 조건검색을 다시 등록한다
+            while self.myStrategy.isRun:
+                try:
+                    await self._openCondition()
+                    break
+                except KiwoomError as e:
+                    self.log("조건검색", "조건검색을 다시 시작하지 못해 1분 뒤에 재시도합니다: {0}".format(e), "error")
+                    await asyncio.sleep(60)
+        except Exception:
+            self.logError("연결")
+
+    def _onDisconnect(self):
+        self.connected = self.subscribed = self.ready = False
+        self.registered.clear()
+
+    # ------------------------------------------------------------------ 조건검색
+    async def refreshConditions(self):
+        data = await self.client.call({"trnm": "CNSRLST"})
+        self.conditions = [{"seq": str(row[0]).strip(), "name": str(row[1]).strip()} for row in data.get("data") or []]
+
+    async def _openCondition(self):
+        # 조건식 번호는 영웅문에서 수정하면 바뀔 수 있어 이름으로 찾는다
+        seqs = [row["seq"] for row in self.conditions if row["name"] == self.conditionName]
+        if not seqs:
+            raise KiwoomError("조건식을 찾을 수 없습니다: {0}".format(self.conditionName))
+        self.conditionSeq = seqs[0]
+        data = await self.client.call({"trnm": "CNSRREQ", "seq": self.conditionSeq, "search_type": "1", "stex_tp": "K"})
+        for row in data.get("data") or []:
+            self._addConStock(stockCode(row.get("jmcode")))
+
+    # 조건에서 이탈한 종목도 계속 감시한다. 실시간 등록 한도를 넘으면 오래된 종목부터 제외한다
+    def _addConStock(self, code):
+        if len(code) != 6:
+            return
+        if code not in self.conStocks:
+            self.conStocks[code] = {"stockCode": code, "nowPrice": 0, "changeRate": 0.0, "tradeCount": 0, "tradeStrength": 0.0}
+            using = set(self.twMyStocks.rows) | {row["stockCode"] for row in self.twChejanStocks.rows.values()}
+            for oldCode in list(self.conStocks):
+                if len(using | set(self.conStocks)) <= MAX_REAL_STOCKS:
+                    break
+                if oldCode not in using and oldCode != code and (oldCode, 1) not in self.myStrategy.orderQueue:
+                    del self.conStocks[oldCode]
+            self.realEvent.set()
+
+    async def start(self, seq):
+        async with self.runLock:
+            if self.myStrategy.isRun:
+                raise ValueError("이미 자동매매가 실행중입니다.")
+            if not self.ready:
+                raise ValueError("서버 연결과 잔고 조회가 끝난 뒤에 시작할 수 있습니다.")
+            names = [row["name"] for row in self.conditions if row["seq"] == str(seq)]
+            if not names:
+                raise ValueError("조건식을 선택해 주세요.")
+
+            self.conditionName = names[0]
+            try:
+                await self._openCondition()
+            except KiwoomError as e:
+                self.conStocks.clear()
+                raise ValueError("조건검색을 시작하지 못했습니다: {0}".format(e)) from None
+            self.myStrategy.isRun = True
+            self.save()
+            self.log("자동매매", "'{0}' 조건으로 자동매매를 시작합니다.".format(self.conditionName))
+
+    async def stop(self):
+        async with self.runLock:
+            if not self.myStrategy.isRun:
+                return
+            self.myStrategy.isRun = False
+            self.myStrategy.conStrategy.clear()
+            self.conStocks.clear()
+            self.realEvent.set()
+            self.log("자동매매", "자동매매를 정지하였습니다. 미체결 주문은 설정한 시간이 지나면 취소됩니다.")
+            try:
+                await self.client.call({"trnm": "CNSRCLR", "seq": self.conditionSeq})
+            except KiwoomError:
+                pass  # 연결이 끊어졌다면 조건검색도 이미 해제된 상태이다
+
+    # 실행중에도 매매상태는 유지하고 설정값만 바꾼다
+    def applySettings(self, values):
+        self.appSettings.apply(values)
+        stateKeys = ("isRun", "newBuyWait")
+        for key, value in vars(InfiniteStrategy(self)).items():
+            if type(value) in (bool, int, float, str) or key in ("startTime", "endTime"):
+                if key not in stateKeys:
+                    setattr(self.myStrategy, key, value)
+        self.save()
+        self.log("설정", "설정을 저장하였습니다.")
+
+    # ------------------------------------------------------------------ 실시간 데이터
+    def onReal(self, realType, item, values):
+        try:
+            if realType == "0B":
+                self._tick(stockCode(values.get("9001") or item), values)
+            elif realType == "00":
+                self._orderEvent(values)
+            elif realType == "04":
+                self._balanceEvent(values)
+            elif realType == "02":
+                if values.get("843") == "I" and str(values.get("841", "")).strip() == self.conditionSeq and self.myStrategy.isRun:
+                    self._addConStock(stockCode(values.get("9001")))
+            elif realType == "0s":
+                state = MARKET_STATE.get(str(values.get("215", "")).strip())
+                if state:
+                    self.log("장운영", "{0} (서버시간 {1}, 남은시간 {2})".format(state, values.get("20", ""), values.get("214", "")))
+        except Exception:
+            self.logError("실시간 데이터({0})".format(realType))
+            self.requestSync()
+
+    def _tick(self, code, values):
+        price = abs(toInt(values.get("10")))
+        if price <= 0:
+            return
+
+        stock = self.twMyStocks.rows.get(code)
+        if stock is not None:
+            self.twMyStocks.addRows(self.calcStock({**stock, "nowPrice": price}))
+        for row in self.twChejanStocks.rows.values():
+            if row["stockCode"] == code:
+                row["nowPrice"] = price
+        if code in self.conStocks:
+            self.conStocks[code].update({
+                "nowPrice": price, "changeRate": toFloat(values.get("12")), "tradeCount": toInt(values.get("13")),
+                "tradeStrength": toFloat(values.get("228")),
+            })
+
+        if self.myStrategy.isRun and self.ready and code in self.stockNames:
+            obj = {
+                "stockCode": code, "f9001": code, "f302": self.stockNames[code], "f307": str(self.basePrice.get(code, 0)),
+                "f10": str(price), "f11": values.get("11", "0"), "f12": values.get("12", "0"), "f13": values.get("13", "0"),
+                "f15": str(toInt(values.get("15"))), "f228": values.get("228", "0"),
+            }
+            self.myStrategy.dataAnalysis(obj)
+            if code in self.conStocks:
+                self.myStrategy.buyStrategy(obj)
+            if stock is not None and stock["averagePrice"] > 0:
+                self.myStrategy.sellStrategy(obj)
+
+    # ------------------------------------------------------------------ 주문
+    # 전략에서 호출한다. 실제 전송은 비동기로 처리하므로 서버의 거부는 orderReject로 전달한다
+    def sendOrder(self, params):
+        if not self.ready:
+            return -1
+        order = {**params, "sCode": stockCode(params["sCode"]), "nQty": int(params["nQty"]), "nPrice": int(params["nPrice"]), "uncertain": 0}
+        self.inflight.append(order)
+        self.seq += 1
+        self.log(SCREEN_NAME.get(order["sScrNo"], "주문") if order["nOrderType"] in (1, 2) else SIDE_NAME[order["nOrderType"]],
+                 "{0} {1:,}주 × {2:,}원 신청 - {3}".format(order["sRQName"], order["nQty"], order["nPrice"], order["reason"]), "order")
+        self.save()
+        self.spawn(self._runOrder(order))
+        return 0
+
+    # 서버로 보내기 직전에 확인한다(호출한도 때문에 대기하는 동안 상황이 바뀔 수 있다)
+    def _guard(self, order):
+        if not self.ready:
+            return "서버와 연결이 끊어져 주문하지 않았습니다."
+        if order["nOrderType"] in (1, 2):
+            return None if self.myStrategy.isRun else "자동매매가 정지되어 주문하지 않았습니다."
+        return None if order["sOrgOrderNo"] in self.twChejanStocks.rows else "이미 처리된 주문입니다."
+
+    async def _runOrder(self, order):
+        side = order["nOrderType"]
+        try:
+            # 취소수량 0은 남은 수량 전부를 뜻한다
+            no = await self.client.order(side, order["sCode"], order["nQty"] if side in (1, 2) else 0, order["nPrice"],
+                                         order.get("sOrgOrderNo", ""), lambda: self._guard(order))
+        except KiwoomError as e:
+            self._orderFail(order, e)
+        except UncertainError as e:
+            # 접수되었을 수 있으므로 잠금을 유지하고(중복주문 방지), 서버의 잔고와 미체결 목록으로 결과를 확인한다
+            order["uncertain"] = time.monotonic()
+            self.log("주문확인", "{0} {1} 결과를 받지 못해 서버에서 확인합니다: {2}".format(order["sRQName"], SIDE_NAME[side], e), "error")
+            self._replay(order["sCode"])
+            self.requestSync()
+        else:
+            if order in self.inflight:
+                self._orderOk(order, no)
+
+    def _orderFail(self, order, error):
+        code, side = order["sCode"], order["nOrderType"]
+        self.inflight.remove(order)
+        self.seq += 1
+        self.myStrategy.orderReject(code, side)
+        if error.code is None and order["sScrNo"] == "3001" and side == 1:
+            self.unban(code)  # 서버로 보내지 않은 주문이므로 재매수금지 대상이 아니다
+        self.refreshRemaining(code)
+        self.log("주문거부", "{0} {1}: {2}".format(order["sRQName"], SIDE_NAME[side], error), "error")
+        self._replay(code)
+        if error.code is not None or side in (3, 4):
+            self.requestSync()  # 잔고나 미체결 내역이 서버와 다를 수 있다
+        self.save()
+
+    def _orderOk(self, order, no):
+        code, side = order["sCode"], order["nOrderType"]
+        self.inflight.remove(order)
+        self.seq += 1
+        if side in (1, 2):
+            self.orderTags[no] = order["sScrNo"]
+            if no in self.twChejanStocks.rows:
+                self.twChejanStocks.rows[no]["screenNo"] = order["sScrNo"]
+            elif no not in self.closed:
+                self._addOrder(no, side, code, order["nPrice"], order["nQty"], 0)
+            self.myStrategy.orderAccept(code, side)
+            self.refreshRemaining(code)
+        elif order["sOrgOrderNo"] in self.twChejanStocks.rows:
+            self.cancelCheck[order["sOrgOrderNo"]] = time.monotonic() + self.CONFIRM_SEC
+        self.save()
+        self._replay(code)
+
+    def _addOrder(self, no, side, code, price, count, filled):
+        self.twChejanStocks.addRows({
+            "chejanTime": datetime.datetime.now().strftime("%H:%M:%S"), "orderNo": no, "hogaGb": "+매수" if side == 1 else "-매도",
+            "stockCode": code, "stockName": self.stockNames.get(code, code), "orderStatus": "체결" if filled else "접수",
+            "nowPrice": price, "orderPrice": price, "orderCount": count, "chejanCount": filled, "missCount": count - filled,
+            "screenNo": self.orderTags.get(no, ""), "recvTime": time.monotonic(),
+        })
+        self.realEvent.set()
+
+    # 주문응답을 기다리느라 보관했던 이벤트를 처리한다
+    def _replay(self, code):
+        for values in self.heldEvents.pop(code, []):
+            self._orderEvent(values)
+
+    # 주문체결(00) 이벤트
+    def _orderEvent(self, values):
+        self.seq += 1
+        no, orgNo = orderNo(values.get("9203")), orderNo(values.get("904"))
+        code = stockCode(values.get("9001"))
+        kind = str(values.get("905", "")).strip()
+        status = str(values.get("913", "")).strip()
+        isReject = status == "거부" or str(values.get("919", "")).strip(" 0") != ""
+        self.setName(code, values.get("302"))
+
+        if "정정" in kind:  # 이 프로그램은 정정주문을 하지 않는다(영웅문에서 직접 정정한 주문)
+            self.requestSync()
+            return
+
+        if "취소" in kind:
+            if isReject:
+                self.myStrategy.orderReject(code, 3 if "매수" in kind else 4)
+                self.log("주문거부", "{0}({1}) {2} 거부".format(self.stockNames.get(code, code), code, kind), "error")
+                self.requestSync()
+            elif status in ("확인", "취소"):
+                self._cancelOrder(orgNo)
+            elif orgNo in self.twChejanStocks.rows:
+                self.cancelCheck[orgNo] = time.monotonic() + self.CONFIRM_SEC
+            return
+
+        side = 1 if "매수" in kind else 2
+        filled, left = toInt(values.get("911")), toInt(values.get("902"))
+        if no in self.closed:
+            if filled > self.closed[no]:
+                self.requestSync()
+            return
+
+        row = self.twChejanStocks.rows.get(no)
+        if row is None:
+            for order in self.inflight:
+                if order["sCode"] == code and order["nOrderType"] == side:
+                    # 응답을 받지 못한 주문은 내용이 같은 이벤트로 접수된 것을 알 수 있다
+                    if order["uncertain"] and order["nQty"] == toInt(values.get("900")) and order["nPrice"] == toInt(values.get("901")):
+                        self._orderOk(order, no)
+                        self._orderEvent(values)
+                    else:
+                        self.heldEvents.setdefault(code, []).append(values)
+                    return
+            if isReject:
+                self.log("주문거부", "{0}({1}) {2} 거부".format(self.stockNames.get(code, code), code, kind), "error")
+            elif status == "접수" and filled == 0 and left > 0:
+                self._addOrder(no, side, code, toInt(values.get("901")), toInt(values.get("900")), 0)  # 영웅문 등에서 직접 주문
+                self.refreshRemaining(code)
+            else:
+                self.requestSync()
+            return
+
+        if isReject:  # 접수된 뒤에 거부된 주문
+            self.twChejanStocks.delRows(no)
+            self.closed[no] = row["chejanCount"]
+            if row["screenNo"]:
+                self.myStrategy.orderInfo[(code, side)] = {"nQty": row["missCount"], "nPrice": row["orderPrice"], "sScrNo": row["screenNo"]}
+                self.myStrategy.orderReject(code, side)
+            self.refreshRemaining(code)
+            self.log("주문거부", "{0}({1}) {2} 거부".format(row["stockName"], code, kind), "error")
+            self.requestSync()
+            return
+
+        delta = filled - row["chejanCount"]
+        if delta > 0:
+            row.update({"chejanCount": filled, "orderStatus": "체결", "recvTime": time.monotonic()})
+            price = toInt(values.get("914")) if toInt(values.get("915")) == delta else 0
+            self._fill(row, delta, abs(price or toInt(values.get("910")) or row["orderPrice"]))
+        row["missCount"] = 0 if left == 0 else row["orderCount"] - row["chejanCount"]
+        if row["chejanCount"] >= row["orderCount"]:
+            self.twChejanStocks.delRows(no)
+            self.closed[no] = row["chejanCount"]
+            self.cancelCheck.pop(no, None)
+            self.realEvent.set()
+        elif left == 0 or status == "취소":
+            self._cancelOrder(no)  # 취소된 주문은 남은 수량이 0인 원주문을 다시 전송해 준다
+        self.refreshRemaining(code)
+        if delta > 0:
+            self.save()
+
+    # 체결된 수량만큼 잔고와 주문가능금액을 바꾼다
+    def _fill(self, row, count, price):
+        code, isBuy = row["stockCode"], row["hogaGb"] == "+매수"
+        stock = self.twMyStocks.rows.get(code)
+        base = {"stockCode": code, "stockName": row["stockName"], "nowPrice": price, "stockCount": count, "reminingCount": 0}
+        message = "{0}({1}) {2:,}주 × {3:,}원 체결 (주문번호 {4}, 남은수량 {5:,}주)".format(
+            row["stockName"], code, count, price, row["orderNo"], row["orderCount"] - row["chejanCount"])
+
+        if isBuy:
+            self.cash -= self.calcStock({**base, "averagePrice": price})["buyAmount"]
+            oldCount, oldPrice = (stock["stockCount"], stock["averagePrice"]) if stock is not None else (0, 0)
+            # 평단가는 올림해서 넣고, 곧이어 오는 잔고 이벤트의 값으로 바꾼다
+            averagePrice = math.ceil((oldCount * oldPrice + count * price) / (oldCount + count))
+            self.setStock(code, averagePrice, price, oldCount + count)
+            self.myStrategy.newBuying.discard(code)
+            self.realEvent.set()
+        elif stock is not None:
+            trade = self.calcStock({**base, "averagePrice": stock["averagePrice"]})
+            self.cash += trade["nowAmount"]
+            self.todayProfit += trade["profit"]
+            message += " 손익 {0:+,}원({1:+.2f}%)".format(int(trade["profit"]), trade["profitRate"])
+            if stock["stockCount"] > count:
+                self.setStock(code, stock["averagePrice"], stock["nowPrice"], stock["stockCount"] - count)
+            else:
+                self._removeStock(code)
+        else:
+            self.requestSync()
+        self.log(SCREEN_NAME.get(row["screenNo"], "직접주문") + " 체결", message, "buy" if isBuy else "sell")
+
+        if code in self.balance:
+            self._applyBalance(code)
+
+    # 전량매도된 종목은 전략상태(추가매수 횟수 등)도 삭제한다
+    def _removeStock(self, code):
+        self.twMyStocks.delRows(code)
+        self.appSettings.myStrategy.pop(code, None)
+        self.myStrategy.addBuyBase.pop(code, None)
+        self.myStrategy.lackNotice.discard(code)
+        self.balance.pop(code, None)
+        self.realEvent.set()
+
+    # 취소가 확인된 주문을 정리하고 전략상태를 되돌린다
+    def _cancelOrder(self, no):
+        row = self.twChejanStocks.rows.get(no)
+        if row is None:
+            return
+        code, filled = row["stockCode"], row["chejanCount"]
+        self.twChejanStocks.delRows(no)
+        self.closed[no] = filled
+        self.cancelCheck.pop(no, None)
+
+        if row["hogaGb"] == "+매수":
+            self.myStrategy.newBuying.discard(code)
+            self.myStrategy.addBuyBase.pop(code, None)
+            if filled == 0 and row["screenNo"] == "3001":
+                self.unban(code)
+        # 추가매수가 일부라도 체결되었다면 평단가가 바뀌었으므로 추가매수 횟수를 유지한다
+        countKey, strategy = COUNT_KEY.get(row["screenNo"]), self.appSettings.myStrategy.get(code)
+        if countKey and strategy is not None and (row["hogaGb"] == "-매도" or filled == 0):
+            strategy[countKey] = max(0, strategy.get(countKey, 0) - 1)
+
+        self.refreshRemaining(code)
+        self.realEvent.set()
+        self.log("주문취소", "{0}({1}) {2} {3:,}주 취소 (주문번호 {4}, 체결 {5:,}주)".format(
+            row["stockName"], code, row["hogaGb"][1:], row["orderCount"] - filled, no, filled), "order")
+        self.save()
+
+    # 잔고(04) 이벤트: 서버가 계산한 평단가를 반영하고, 보유수량이 맞는지 확인한다
+    def _balanceEvent(self, values):
+        code = stockCode(values.get("9001"))
+        self.seq += 1
+        self.setName(code, values.get("302"))
+        self.balance[code] = (abs(toInt(values.get("930"))), abs(toInt(values.get("931"))), time.monotonic() + self.BALANCE_SEC)
+        self._applyBalance(code)
+
+    def _applyBalance(self, code):
+        count, averagePrice, _ = self.balance[code]
+        stock = self.twMyStocks.rows.get(code)
+        if (stock["stockCount"] if stock is not None else 0) == count:
+            del self.balance[code]
+            if stock is not None and averagePrice > 0:
+                self.setStock(code, averagePrice, stock["nowPrice"], count)
+
+    # ------------------------------------------------------------------ 서버 잔고와 맞추기
+    def requestSync(self):
+        self.syncEvent.set()
+
+    async def _syncLoop(self):
+        while True:
+            try:
+                await asyncio.wait_for(self.syncEvent.wait(), self.SYNC_SEC)
+            except asyncio.TimeoutError:
+                pass
+            self.syncEvent.clear()
+            if not self.subscribed:
+                continue
+            try:
+                isDone = await self._sync()
+            except (KiwoomError, UncertainError) as e:
+                self.log("잔고조회", "실패하여 다시 조회합니다: {0}".format(e), "error")
+                isDone = False
+                await asyncio.sleep(3)
+            except Exception:
+                self.logError("잔고조회")
+                isDone = False
+                await asyncio.sleep(10)
+            if not isDone:
+                self.requestSync()
+                await asyncio.sleep(0.5)
+
+    # 조회하는 동안 주문이나 체결이 있었다면 이미 지난 정보이므로 다시 조회한다
+    async def _sync(self):
+        while any(not order["uncertain"] for order in self.inflight):
+            await asyncio.sleep(0.1)
+        wait = max([order["uncertain"] + self.UNCERTAIN_SEC - time.monotonic() for order in self.inflight] or [0])
+        if wait > 0:
+            await asyncio.sleep(wait)
+
+        seq = self.seq
+        profitDate = datetime.date.today().strftime("%Y%m%d")
+        holdings, (cashInfo, _), pendings, profitInfo = await asyncio.gather(
+            self.client.requestList("kt00004", {"qry_tp": "0", "dmst_stex_tp": "KRX"}, "stk_acnt_evlt_prst"),
+            self.client.request("kt00011", {"stk_cd": "005930", "uv": ""}),
+            self.client.requestList("ka10075", {"all_stk_tp": "0", "trde_tp": "0", "stk_cd": "", "stex_tp": "0"}, "oso"),
+            self._requestProfit(profitDate),
+        )
+        await asyncio.sleep(self.SETTLE_SEC)
+        if seq != self.seq or not self.subscribed:
+            return False
+        self._applySync(holdings, cashInfo, pendings, profitInfo)
+        return True
+
+    # 당일 실현손익은 화면에 표시만 하므로 실패해도 매매에 영향을 주지 않는다
+    async def _requestProfit(self, date):
+        try:
+            data, _ = await self.client.request("ka10074", {"strt_dt": date, "end_dt": date})
+            return toInt(data.get("rlzt_pl"))
+        except (KiwoomError, UncertainError):
+            return None
+
+    def _applySync(self, holdings, cashInfo, pendings, profit):
+        strategy = self.myStrategy
+        oldCount = {code: row["stockCount"] for code, row in self.twMyStocks.rows.items()}
+        held = {}
+        for row in holdings:
+            code, count = stockCode(row.get("stk_cd")), toInt(row.get("rmnd_qty"))
+            if len(code) == 6 and count > 0:
+                self.setName(code, row.get("stk_nm"))
+                held[code] = (abs(toInt(row.get("avg_prc"))), abs(toInt(row.get("cur_prc"))), count)
+
+        server = {}
+        for row in pendings:
+            no, kind, left = orderNo(row.get("ord_no")), str(row.get("io_tp_nm", "")), toInt(row.get("oso_qty"))
+            if no and left > 0 and "취소" not in kind:
+                code, count = stockCode(row.get("stk_cd")), toInt(row.get("ord_qty"))
+                self.setName(code, row.get("stk_nm"))
+                server[no] = (1 if "매수" in kind else 2, code, abs(toInt(row.get("ord_pric"))), count, count - left)
+
+        # 보유수량의 변화로 주문이 체결되었는지 판단한다
+        def isFilled(code, side):
+            diff = held.get(code, (0, 0, 0))[2] - oldCount.get(code, 0)
+            return diff > 0 if side == 1 else diff < 0
+
+        # 1. 응답을 받지 못한 주문의 결과를 확정한다
+        for order in [order for order in self.inflight if order["uncertain"]]:
+            code, side = order["sCode"], order["nOrderType"]
+            if side in (3, 4):
+                self.inflight.remove(order)  # 원주문이 남아 있다면 아래에서 다시 취소할 수 있게 된다
+                continue
+            matches = [no for no, info in server.items() if info[:4] == (side, code, order["nPrice"], order["nQty"])
+                       and no not in self.twChejanStocks.rows and no not in self.orderTags]
+            if matches:
+                self._orderOk(order, matches[0])
+            elif isFilled(code, side):
+                self.inflight.remove(order)
+                strategy.orderAccept(code, side)
+                self.log("주문확인", "{0} {1} 주문이 체결된 것을 확인하였습니다.".format(order["sRQName"], SIDE_NAME[side]), "order")
+            else:
+                self._orderFail(order, KiwoomError("서버에 접수되지 않았습니다."))
+
+        # 2. 미체결 목록
+        for no, row in list(self.twChejanStocks.rows.items()):
+            if no not in server:
+                if isFilled(row["stockCode"], 1 if row["hogaGb"] == "+매수" else 2):
+                    self.twChejanStocks.delRows(no)
+                    self.closed[no] = row["chejanCount"]
+                    self.cancelCheck.pop(no, None)
+                else:
+                    self._cancelOrder(no)
+        for no, (side, code, price, count, filled) in server.items():
+            row = self.twChejanStocks.rows.get(no)
+            if row is None:
+                self.closed.pop(no, None)
+                self._addOrder(no, side, code, price, count, filled)
+            else:
+                row.update({"chejanCount": filled, "missCount": count - filled, "orderStatus": "체결" if filled else "접수"})
+                if row["isCancel"] and no not in self.cancelCheck:
+                    row["isCancel"] = False
+
+        # 3. 보유종목
+        for code in [code for code in self.twMyStocks.rows if code not in held]:
+            self._removeStock(code)
+        for code in [code for code in self.appSettings.myStrategy if code not in held]:
+            del self.appSettings.myStrategy[code]
+        for code, (averagePrice, nowPrice, count) in held.items():
+            self.setStock(code, averagePrice, nowPrice, count)
+        self.balance.clear()
+
+        # 4. 이미 끝난 매수의 잠금을 해제한다
+        buying = {row["stockCode"] for row in self.twChejanStocks.rows.values() if row["hogaGb"] == "+매수"}
+        buying |= {code for code, side in strategy.orderQueue if side == 1}
+        strategy.newBuying.intersection_update(buying - set(held))
+        for code in [code for code in strategy.addBuyBase if code not in buying]:
+            del strategy.addBuyBase[code]
+
+        # 5. 서버의 주문가능금액은 진행중인 매수주문 금액이 빠진 값이고, 전략에서 다시 빼므로 더해 둔다
+        self.cash = toInt(cashInfo.get("min_ord_alow_amt")) + strategy.getBuyingAmount()
+        if profit is not None:
+            self.todayProfit = profit
+
+        if not self.ready:
+            self.ready = True
+            self._onStatus("모의투자 서버에 연결되었습니다. 잔고 조회를 마쳤습니다.")
+        self.realEvent.set()
+        self.save()
+
+    # ------------------------------------------------------------------ 실시간 등록과 종목명 조회
+    async def _realLoop(self):
+        while True:
+            await self.realEvent.wait()
+            self.realEvent.clear()
+            if not self.subscribed:
+                continue
+            try:
+                await self._updateReal()
+            except (KiwoomError, UncertainError) as e:
+                self.log("실시간 등록", "실패하여 다시 시도합니다: {0}".format(e), "error")
+                self.realEvent.set()
+                await asyncio.sleep(3)
+
+    async def _updateReal(self):
+        codes = list(self.twMyStocks.rows) + [row["stockCode"] for row in self.twChejanStocks.rows.values()] + list(self.conStocks)
+        codes = list(dict.fromkeys(codes))
+        removes = sorted(self.registered - set(codes))
+        if removes:
+            await self.client.call({"trnm": "REMOVE", "grp_no": "1", "refresh": "1", "data": [{"item": removes, "type": ["0B"]}]})
+            self.registered.difference_update(removes)
+        adds = [code for code in codes if code not in self.registered]
+        for idx in range(0, len(adds), 50):
+            await self.client.call({"trnm": "REG", "grp_no": "1", "refresh": "1", "data": [{"item": adds[idx:idx + 50], "type": ["0B"]}]})
+            self.registered.update(adds[idx:idx + 50])
+
+        names = [code for code in codes if code not in self.basePrice]
+        for idx in range(0, len(names), 50):
+            rows = await self.client.requestList("ka10095", {"stk_cd": "|".join(names[idx:idx + 50])}, "atn_stk_infr")
+            for row in rows:
+                code = stockCode(row.get("stk_cd"))
+                self.setName(code, row.get("stk_nm"))
+                self.basePrice[code] = abs(toInt(row.get("base_pric")))
+                if code in self.conStocks and self.conStocks[code]["nowPrice"] == 0:
+                    self.conStocks[code].update({"nowPrice": abs(toInt(row.get("cur_prc"))), "changeRate": toFloat(row.get("flu_rt"))})
+
+    # ------------------------------------------------------------------ 정기 처리
+    async def _timerLoop(self):
+        while True:
+            await asyncio.sleep(0.5)
+            try:
+                self._timer()
+            except Exception:
+                self.logError("정기처리")
+                await asyncio.sleep(5)
+
+    def _timer(self):
+        now = time.monotonic()
+        if self.today != self._date():  # 날짜가 바뀌면 재매수금지 목록을 비운다(주문번호도 매일 새로 시작한다)
+            self.today = self._date()
+            self.appSettings.orderList.clear()
+            self.orderTags.clear()
+            self.closed.clear()
+            self.cancelCheck.clear()
+            self.todayProfit = 0
+            self.requestSync()
+            self.save()
+
+        # 미체결 대기시간을 초과한 주문 취소(이 프로그램에서 신청한 주문만)
+        if self.ready and self.appSettings.vOrderCancelSecActive:
+            for row in self.twChejanStocks.getRowDatas():
+                if row["screenNo"] and not row["isCancel"] and now - row["recvTime"] > self.appSettings.vOrderCancelSec:
+                    self.myStrategy.orderCancel(row)
+
+        # 취소가 확인되지 않거나 잔고 이벤트와 보유수량이 다르면 서버에서 다시 조회한다
+        for no in [no for no, limit in self.cancelCheck.items() if now > limit]:
+            del self.cancelCheck[no]
+            self.requestSync()
+        for code in [code for code, info in self.balance.items() if now > info[2]]:
+            del self.balance[code]
+            self.requestSync()
+
+        if now - self.saveTime > 10:
+            self.save()
+
+    # ------------------------------------------------------------------ 화면에 표시할 상태
+    # 해당 순수익율이 되는 가격(수수료 절삭과 호가단위 때문에 실제 주문가격과 조금 다를 수 있다)
+    def _priceAt(self, averagePrice, rate):
+        return averagePrice * (1 + self.buyTaxRate) * (1 + rate / 100) / (1 - self.sellTaxRate - self.taxRate)
+
+    def getState(self):
+        s, isTrailing = self.appSettings, self.appSettings.currentTab == 0
+        stocks = []
+        for row in self.twMyStocks.getRowDatas():
+            state = s.myStrategy.get(row["stockCode"], {})
+            addCount = state.get("tsAddBuy" if isTrailing else "slAddBuy", 0)
+            isActive = isTrailing and (state.get("tsActive", False) or addCount > 0)
+            sellRate = InfiniteStrategy.MIN_PROFIT_RATE if isActive else (s.vtsTargetProfit if isTrailing else s.vslTargetProfit)
+            isAddBuy = s.vtsTouchDivideBuyActive if isTrailing else s.vslTouchDivideBuyActive
+            sellPrice = self._priceAt(row["averagePrice"] + 1, sellRate)
+            buyPrice = self._priceAt(row["averagePrice"], s.vtsTargetLoss if isTrailing else s.vslTargetLoss)
+            stocks.append({
+                **row, "addCount": addCount,
+                "sellPrice": math.ceil(sellPrice / priceTick(sellPrice)) * priceTick(sellPrice),
+                "addBuyPrice": int(buyPrice / priceTick(buyPrice)) * priceTick(buyPrice) if isAddBuy else 0,
+            })
+
+        orders = [{**row, "title": SCREEN_NAME.get(row["screenNo"], "직접주문")} for row in self.twChejanStocks.getRowDatas()]
+        for row in orders:
+            del row["recvTime"]
+        cons = []
+        for code, row in reversed(self.conStocks.items()):
+            moment = self.myStrategy.conStrategy.get(code, {})
+            cons.append({**row, "stockName": self.stockNames.get(code, ""), "momentCount": len(moment.get("momentList", [])),
+                         "momentStrength": moment.get("momentStrength", 0), "momentSell": moment.get("momentSell", 0)})
+
+        buyAmount, nowAmount = sum(row["buyAmount"] for row in stocks), sum(row["nowAmount"] for row in stocks)
+        return {
+            "status"    : {"hasKey": self.client is not None, "connected": self.connected, "ready": self.ready,
+                           "message": self.statusMessage, "isRun": self.myStrategy.isRun},
+            "account"   : {
+                "cash": self.cash, "orderable": max(0, int(self.getAccountInfo()["vOrderableAmount"] - self.myStrategy.getBuyingAmount())),
+                "buyAmount": buyAmount, "nowAmount": nowAmount, "profit": nowAmount - buyAmount,
+                "profitRate": (nowAmount - buyAmount) / buyAmount * 100 if buyAmount else 0, "todayProfit": int(self.todayProfit),
+                "slotUsed": len(self.myStrategy.getTradeStocks()), "slotMax": s.vTradeMaxCount,
+            },
+            "conditions": self.conditions,
+            "condition" : self.conditionName,
+            "stocks"    : stocks,
+            "orders"    : orders,
+            "conStocks" : cons,
+            "banList"   : [{"stockCode": code, "stockName": name} for code, name in sorted(s.orderList, key=lambda row: row[1])],
+            "settings"  : s.toDict(),
+            "logs"      : list(self.logs)[-200:],
+        }

@@ -4,6 +4,9 @@ Kiwoom OpenAPI를 이용하여 조건식을 활용한 간단한 자동매매 프
 환경설정 및 추가개발을 하지 않는다면, 무설치 버전을(dist/main.exe) 통하며 아래 필수사항만 충족된다면 사용가능<br/>
 $\bf{\color{#FF2222}(분석/차트/통계에 대한 데이터는... HTS/MTS를 이용하시는걸 추천)}$
 
+# 웹버전(모의투자 전용)
+키움 REST API로 실행하고 브라우저로 보는 버전입니다. 실행방법은 [web/README.md](web/README.md)를 참고하세요.
+
 # 프로젝트 참조 Package
     - PyQt5(5.15.9)
     - PyQt5Singleton(0.1)

@@ -1,6 +1,5 @@
 import datetime, time;
 
-from PyQt5 import QtCore;
 from modules.strategy.AbstractStrategy import AbstractStrategy;
 
 #1. 조건검색으로 검색된 항목을 이탈시키지 않고.. 계속 모니터링하면서..
