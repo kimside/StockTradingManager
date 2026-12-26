@@ -122,7 +122,7 @@ function drawAccounts() {
     card.node.setAttribute("aria-current", String(detail !== null && row.id === detail.id));
     card.name.textContent = card.name.title = row.name;
     card.status.className = "status " + statusTone(status);
-    card.state.textContent = !status.ready ? (status.connected ? "잔고 조회 중" : "연결 안 됨") : status.isRun ? "실행중" : "정지";
+    card.state.textContent = !status.ready ? (status.connected ? "잔고 조회 중" : "연결 안 됨") : status.isRun ? (status.isBlocked ? "매수 멈춤" : "실행중") : "정지";
     card.profit.textContent = `${signed(account.profit)}원 (${percent(account.profitRate)})`;
     card.profit.className = tone(account.profit);
     card.today.textContent = `오늘 실현 ${signed(account.todayProfit)}원`;
@@ -138,7 +138,7 @@ function drawAccounts() {
     + (accounts.some(row => row.account.capitalLimit === 0) ? "제한 없음" : won(sum("capitalLimit")) + "원"));
 }
 
-const statusTone = status => (status.ready ? (status.isRun ? "ok" : "off") : status.connected ? "" : "bad");
+const statusTone = status => (status.ready ? (status.isBlocked ? "" : status.isRun ? "ok" : "off") : status.connected ? "" : "bad");
 
 // 계좌를 바꾼다. 서버가 선택한 계좌의 내용을 보내면 화면이 바뀐다
 let selected = localStorage.getItem("account") || "";

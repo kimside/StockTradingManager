@@ -4,6 +4,7 @@ import datetime
 import json
 import os
 import re
+import time
 import traceback
 from urllib.parse import urlsplit
 
@@ -31,6 +32,7 @@ API_PATH = {
 
 RATE_LIMIT = 1700     # 호출한도 초과
 INVALID_TOKEN = 8005  # 유효하지 않은 토큰
+CHANGED_IP = 8010     # 토큰을 발급받은 뒤에 이 PC의 공인 IP가 바뀜
 LOGIN_TIMEOUT = 10    # 실시간 서버 로그인 응답 대기시간(초)
 
 
@@ -126,6 +128,7 @@ class KiwoomClient:
         self.token = None
         self.tokenExpire = None
         self.tokenLock = asyncio.Lock()
+        self.tokenError = None  # 마지막으로 발급을 거절당한 시각과 오류
         self.waiters = {}
         self.sendLocks = {}
         self.closing = False
@@ -183,9 +186,16 @@ class KiwoomClient:
         async with self.tokenLock:
             now = datetime.datetime.now()
             if isNew or self.token is None or now >= self.tokenExpire:
-                data, _ = await self._post("/oauth2/token", {
-                    "grant_type": "client_credentials", "appkey": self.appKey, "secretkey": self.secretKey,
-                })
+                # 동시에 기다리던 요청들이 방금 거절당한 발급을 차례로 다시 요청하지 않게 한다
+                if self.tokenError is not None and time.monotonic() - self.tokenError[0] < 0.9:
+                    raise KiwoomError(str(self.tokenError[1]), self.tokenError[1].code)
+                try:
+                    data, _ = await self._post("/oauth2/token", {
+                        "grant_type": "client_credentials", "appkey": self.appKey, "secretkey": self.secretKey,
+                    })
+                except KiwoomError as e:
+                    self.tokenError = time.monotonic(), e
+                    raise
                 try:
                     token, expire = data["token"], datetime.datetime.strptime(data["expires_dt"], "%Y%m%d%H%M%S")
                 except (KeyError, TypeError, ValueError):
@@ -195,29 +205,49 @@ class KiwoomClient:
                 self.tokenExpire = max(expire - datetime.timedelta(minutes=10), now + datetime.timedelta(minutes=1))
             return self.token
 
+    # 사용할 수 없는 토큰을 버린다(여러 요청이 동시에 실패해도 한 번만 새로 발급받는다)
+    async def _dropToken(self, token, isRevoke):
+        async with self.tokenLock:
+            if self.token != token:
+                return
+            self.token = None
+            if isRevoke:  # 유효기간이 남은 토큰은 폐기해야 새 IP로 발급받을 수 있다
+                try:
+                    await self._post("/oauth2/revoke", {"appkey": self.appKey, "secretkey": self.secretKey, "token": token})
+                except (KiwoomError, UncertainError):
+                    pass
+
     # guard: 호출한도 대기가 끝나고 실제로 보내기 직전에 다시 확인하는 함수(보내지 않을 이유를 문자열로 반환)
     async def request(self, apiId, body, guard=None, headers=None):
         for retry in range(3, -1, -1):
             await self.limiter.wait(apiId)
-            token = await self.ensureToken()
+            try:
+                token = await self.ensureToken()
+            except KiwoomError as e:
+                # 재발급을 거절당하면(새 IP가 등록되지 않은 경우 등) 연결을 끊는다. 다시 연결하는 간격은 점점 길어지므로 인증을 계속 요청하지 않는다
+                if e.code not in (None, RATE_LIMIT) and self.socket is not None:
+                    await self.socket.close()
+                raise
             reason = guard() if guard is not None else None
             if reason:
                 raise KiwoomError(reason)
             try:
                 return await self._post(API_PATH[apiId], body, {"api-id": apiId, "authorization": "Bearer " + token, **(headers or {})})
             except KiwoomError as e:
-                # 두 오류는 서버가 요청을 처리하지 않은 것이 확실하므로 다시 보내도 주문이 중복되지 않는다
-                if retry == 0 or e.code not in (RATE_LIMIT, INVALID_TOKEN):
+                # 세 오류는 서버가 요청을 처리하지 않은 것이 확실하므로 다시 보내도 주문이 중복되지 않는다
+                if retry == 0 or e.code not in (RATE_LIMIT, INVALID_TOKEN, CHANGED_IP):
                     raise
-                if e.code == INVALID_TOKEN and self.token == token:
-                    self.token = None
+                if e.code != RATE_LIMIT:
+                    await self._dropToken(token, e.code == CHANGED_IP)
 
-    # 연속조회가 있는 목록을 끝까지 조회한다
-    async def requestList(self, apiId, body, listKey):
+    # 연속조회가 있는 목록을 끝까지 조회한다. info: 목록 외의 값을 담을 dict
+    async def requestList(self, apiId, body, listKey, info=None):
         rows, headers = [], None
         while True:
             data, resHeaders = await self.request(apiId, body, headers=headers)
             rows.extend(data.get(listKey) or [])
+            if info is not None:
+                info.update({key: value for key, value in data.items() if key != listKey})
             if resHeaders.get("cont-yn") != "Y" or not resHeaders.get("next-key"):
                 return rows
             headers = {"cont-yn": "Y", "next-key": resHeaders["next-key"]}

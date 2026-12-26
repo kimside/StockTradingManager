@@ -64,14 +64,17 @@ async def runAccount(args, seed):
             problems.append("잠금이 남아있음: {0} {1} {2}".format(strategy.newBuying, strategy.addBuyBase, strategy.getTradeStocks()))
         if maxSlots > maxCount:
             problems.append("최대 종목수 초과 {0} > {1}".format(maxSlots, maxCount))
+        if b.engine.buyBlock:
+            problems.append("매수가 멈춘 채로 끝남: {0}".format(b.engine.buyBlock))
         problems += b.server.violations
         problems += [row["message"] for row in b.engine.logs if "Traceback" in row["message"]]
 
         buys = [row for row in b.server.trades if row["side"] == 1]
         sells = [row for row in b.server.trades if row["side"] == 2]
-        print("{0} seed {1:<3} {2:<7} 한도 {3:>9,} 종목 {4}/{5} 매수체결 {6:>3} 매도체결 {7:>3} 최저순수익 {8} 실현손익 {9:>9,.0f} 취소확인 {10:<7} 선정 {11}".format(
+        print("{0} seed {1:<3} {2:<7} 한도 {3:>9,} 종목 {4}/{5} 매수체결 {6:>3} 매도체결 {7:>3} 최저순수익 {8} 실현손익 {9:>9,.0f} 취소확인 {10:<7} 선정 {11} 잔고확인 {12}회".format(
             "실패" if problems else "정상", seed, args.faults, limit, maxSlots, maxCount, len(buys), len(sells),
-            "{0:.3f}%".format(min(row["net"] for row in sells)) if sells else "-", b.server.profit, b.server.cancelMode, mode))
+            "{0:.3f}%".format(min(row["net"] for row in sells)) if sells else "-", b.server.profit, b.server.cancelMode, mode,
+            sum(row["repeat"] for row in b.engine.logs if row["title"] == "잔고확인" and row["kind"] == "error")))
         for text in list(dict.fromkeys(problems))[:15]:
             print("   -", text)
     return 1 if problems else 0

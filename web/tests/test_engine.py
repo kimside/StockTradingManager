@@ -372,7 +372,7 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
     # 시세 등록 응답을 받자마자 끊어지면, 끊어진 연결에 등록한 종목을 새 연결에 다시 등록해야 한다
     async def test_disconnect_while_registering(self):
         async with Bench(stocks=ONE) as b:
-            call, faults = b.client.call, ["0B"]
+            call, faults, isDropped = b.client.call, ["0B"], []
 
             async def badCall(message):
                 result = await call(message)
@@ -380,11 +380,12 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
                     faults.clear()
                     await b.server.dropSockets()
                     await until(lambda: not b.engine.connected)
+                    isDropped.append(True)
                 return result
 
             b.client.call = badCall
             await b.engine.start("0")
-            await until(lambda: not faults and b.engine.ready)
+            await until(lambda: isDropped and b.engine.ready)
             await until(lambda: any(("0B", CODE) in items for items in b.server.sockets.values()) and CODE in b.engine.stockNames)
             await b.ticks(10000, 10, 60)
             await until(lambda: CODE in b.server.holdings)

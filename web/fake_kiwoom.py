@@ -71,6 +71,10 @@ class FakeKiwoom:
         self.details = {}     # {code: DETAIL에서 바꿀 값}
         self.badPaths = set()
         self.tokens = set()
+        self.address = "집"         # 접속하는 PC의 공인 IP
+        self.addresses = {"집"}     # 등록한 IP
+        self.tokenAddress = {}      # 토큰을 발급받은 IP
+        self.tokenCount = 0         # 토큰을 요청한 횟수
         self.lastCall = {}
         self.tasks = set()
 
@@ -114,8 +118,12 @@ class FakeKiwoom:
         body = await request.json()
         if body.get("appkey") != self.appKey or body.get("grant_type") != "client_credentials":
             return web.json_response({"return_code": 3, "return_msg": "인증에 실패했습니다[8001:App Key와 Secret Key 검증에 실패했습니다]"})
+        self.tokenCount += 1
+        if self.address not in self.addresses:
+            return web.json_response({"return_code": 3, "return_msg": "인증에 실패했습니다[8050:IP가 등록되지 않았습니다]"})
         token = "token{0}".format(self.random.random())
         self.tokens.add(token)
+        self.tokenAddress[token] = self.address
         expire = datetime.datetime.now() + datetime.timedelta(hours=24)
         return web.json_response({"return_code": 0, "return_msg": "정상적으로 처리되었습니다", "token_type": "bearer", "token": token,
                                   "expires_dt": expire.strftime("%Y%m%d%H%M%S")})
@@ -127,8 +135,11 @@ class FakeKiwoom:
     async def _api(self, request):
         apiId, body = request.headers.get("api-id"), await request.json()
         fail = lambda code, msg: web.json_response({"return_code": 5, "return_msg": "{0}[{1}:{0}]".format(msg, code)})
-        if request.headers.get("authorization", "")[7:] not in self.tokens:
+        token = request.headers.get("authorization", "")[7:]
+        if token not in self.tokens:
             return web.json_response({"return_code": 3, "return_msg": "인증에 실패했습니다[8005:Token이 유효하지 않습니다]"}, status=401)
+        if self.tokenAddress[token] != self.address:
+            return web.json_response({"return_code": 3, "return_msg": "인증에 실패했습니다[8010:Token을 발급받은 IP와 서비스를 요청한 IP가 동일하지 않습니다]"})
         if self.chance("rateLimit"):
             return web.json_response({"return_code": 5, "return_msg": "허용된 요청 개수를 초과하였습니다[1700:허용된 요청 개수를 초과하였습니다]"}, status=429)
         self.requests.append((apiId, body))
@@ -155,7 +166,7 @@ class FakeKiwoom:
         return {"acctNo": self.accountNo}
 
     def _kt00004(self, body):
-        return {"stk_acnt_evlt_prst": [{
+        return {"tot_pur_amt": str(int(sum(amount for _, amount in self.holdings.values()))).zfill(12), "stk_acnt_evlt_prst": [{
             "stk_cd": "A" + code, "stk_nm": self.stocks[code][0], "rmnd_qty": str(count).zfill(12),
             "avg_prc": str(int(amount / count)).zfill(12), "cur_prc": str(self.price[code]).zfill(12),
         } for code, (count, amount) in self.holdings.items()]}

@@ -85,6 +85,10 @@ class TradeEngine:
     BALANCE_SEC = 2       # 잔고 이벤트와 보유수량이 다를 때 기다리는 시간
     SETTLE_SEC = 0.3      # 잔고 조회 직후 늦게 도착하는 이벤트를 기다리는 시간
     SAVE_SEC = 10         # 매매상태를 정기적으로 저장하는 간격
+    RECHECK_SEC = 3       # 매도한 기록 없이 보유종목이 줄었을 때 다시 조회하는 간격(조회할 때마다 이만큼씩 길어진다)
+    RECHECK_COUNT = 3     # 그때 같은 결과가 이 횟수만큼 이어지면 받아들인다
+    SOLD_SEC = 180        # 매도한 수량이 서버의 잔고에 늦게 반영될 수 있다고 보는 시간
+    UNKNOWN_COUNT = 3     # 체결도 취소도 확인되지 않은 매수주문이 이 횟수만큼 이어지면 매수를 멈춘다
     RETRY_SEC = 60        # 감시할 종목을 찾지 못했을 때 다시 시도하는 간격
 
     def __init__(self, dataDir, accountId="default"):
@@ -124,6 +128,9 @@ class TradeEngine:
         self.heldEvents = {}   # 주문응답보다 먼저 도착한 이벤트
         self.cancelCheck = {}  # 취소 확인을 기다리는 원주문번호와 기한
         self.balance = {}      # 마지막 잔고 이벤트(수량, 평단가, 확인기한)
+        self.doubt = None      # 매도한 기록 없이 줄어든 보유종목을 다시 확인하는 중이면 그 내용
+        self.unknownBuy = 0    # 체결도 취소도 확인되지 않은 매수주문이 이어진 횟수
+        self.sold = collections.deque(maxlen=100)  # 최근에 매도한 (종목코드, 수량, 시각)
         self.seq = 0           # 주문/체결이 있을 때마다 증가(조회한 잔고가 최신인지 확인용)
 
         # 연결상태
@@ -173,6 +180,16 @@ class TradeEngine:
     def autoMode(self):
         return next((mode for mode, name in AUTO_MODES.items() if name == self.conditionName), None)
 
+    # 신규매수와 추가매수를 멈춰야 하면 그 이유. 매도는 순수익이 있을 때만 하므로 멈추지 않는다
+    @property
+    def buyBlock(self):
+        if self.doubt is not None:
+            return "보유종목을 확인하지 못해 매수를 멈췄습니다. " + ("매도는 계속합니다." if self.doubt["same"] < self.RECHECK_COUNT else
+                   "영웅문의 잔고에 정말 없다면 [시작]을 다시 눌러 주세요(실행중이면 먼저 정지). 매도는 계속합니다.")
+        if self.unknownBuy >= self.UNKNOWN_COUNT:
+            return "매수주문의 결과를 연속으로 확인하지 못해 매수를 멈췄습니다. 영웅문에서 잔고를 확인한 뒤 정지하고 다시 시작해 주세요. 매도는 계속합니다."
+        return ""
+
     # 연결을 끊어도 되는 상태(매매하지 않고, 자동취소를 기다리는 주문도 없다)
     def isIdle(self):
         return not (self.myStrategy.isRun or self.runLock.locked() or self.inflight or self.twChejanStocks.rows)
@@ -193,6 +210,11 @@ class TradeEngine:
         self.conditionName = state.get("conditionName", "")
         self.customName = state.get("name", "")
         self.savedNo = state.get("accountNo", "")
+        self.cash = state.get("cash", 0)
+        for code, name, averagePrice, nowPrice, count in state.get("holdings", []):  # 서버의 잔고를 조회하기 전까지 매매하지 않는다
+            self.setName(code, name)
+            self.twMyStocks.addRows(self.calcStock({"stockCode": code, "stockName": name, "averagePrice": averagePrice,
+                                                    "nowPrice": nowPrice, "stockCount": count, "reminingCount": 0}))
         if state.get("date") == self.today:  # 재매수금지 목록과 주문번호는 당일에만 유효하다
             self.appSettings.orderList.update((code, name) for code, name in state.get("orderList", []))
             self.orderTags.update(state.get("orderTags", {}))
@@ -222,6 +244,9 @@ class TradeEngine:
             "conditionName": self.conditionName,
             "name"         : self.customName,
             "accountNo"    : self.savedNo,
+            "cash"         : self.cash,
+            "holdings"     : [[row["stockCode"], row["stockName"], row["averagePrice"], row["nowPrice"], row["stockCount"]]
+                              for row in self.twMyStocks.rows.values()],
         })
 
     def log(self, title, message, kind="info"):
@@ -373,6 +398,7 @@ class TradeEngine:
         if self.accountNo:
             return
         accountNo = ""
+        await self.client.ensureToken()  # 인증을 거절당하면(IP 미등록 등) 계좌를 확인하지 않은 채로 넘어가지 않는다
         try:
             data, _ = await self.client.request("ka00001", {})
             accountNo = str(data.get("acctNo") or "").strip()
@@ -389,6 +415,8 @@ class TradeEngine:
             self.appSettings.orderList.clear()
             self.appSettings.myStrategy.clear()
             self.orderTags.clear()
+            self.twMyStocks.rows.clear()
+            self.doubt = None
             self.log("연결", "키의 계좌가 바뀌어 이전 계좌의 매매상태를 비웠습니다. 설정은 그대로 사용합니다.")
         self.savedNo = accountNo or self.savedNo
         self.accountNo = accountNo or self.savedNo or self.accountId
@@ -556,6 +584,10 @@ class TradeEngine:
                     raise ValueError("조건검색을 시작하지 못했습니다: {0}".format(e)) from None
                 self.watchDate, self.watchEarly = self.today, self._clock() < self._watchTime()
             self.myStrategy.isRun = True
+            self.unknownBuy = 0
+            if self.doubt is not None and self.doubt["same"] >= self.RECHECK_COUNT:
+                self.doubt["isConfirmed"] = True  # 안내를 본 사용자가 잔고를 확인하고 다시 시작하였다
+                self.requestSync()
             self.save()
             self.log("자동매매", "'{0}' {1} 자동매매를 시작합니다.".format(self.conditionName, "조건으로" if self.autoMode is None else "방식으로"))
             if self.autoMode is not None:
@@ -639,7 +671,7 @@ class TradeEngine:
                 "f15": str(toInt(values.get("15"))), "f228": values.get("228", "0"),
             }
             self.myStrategy.dataAnalysis(obj)
-            if code in self.conStocks:
+            if code in self.conStocks and not self.buyBlock:
                 self.myStrategy.buyStrategy(obj)
             if stock is not None and stock["averagePrice"] > 0:
                 self.myStrategy.sellStrategy(obj)
@@ -647,7 +679,7 @@ class TradeEngine:
     # ------------------------------------------------------------------ 주문
     # 전략에서 호출한다. 실제 전송은 비동기로 처리하므로 서버의 거부는 orderReject로 전달한다
     def sendOrder(self, params):
-        if not self.ready:
+        if not self.ready or (params["nOrderType"] == 1 and self.buyBlock):
             return -1
         order = {**params, "sCode": stockCode(params["sCode"]), "nQty": int(params["nQty"]), "nPrice": int(params["nPrice"]), "uncertain": 0}
         if self.autoMode is not None:
@@ -664,6 +696,8 @@ class TradeEngine:
     def _guard(self, order):
         if not self.ready:
             return "서버와 연결이 끊어져 주문하지 않았습니다."
+        if order["nOrderType"] == 1 and self.buyBlock:
+            return self.buyBlock
         if order["nOrderType"] in (1, 2):
             return None if self.myStrategy.isRun else "자동매매가 정지되어 주문하지 않았습니다."
         return None if order["sOrgOrderNo"] in self.twChejanStocks.rows else "이미 처리된 주문입니다."
@@ -762,6 +796,7 @@ class TradeEngine:
         filled, left = toInt(values.get("911")), toInt(values.get("902"))
         if no in self.closed:
             if filled > self.closed[no]:
+                self._resetUnknownBuy()
                 self.requestSync()
             return
 
@@ -816,13 +851,14 @@ class TradeEngine:
     # 체결된 수량만큼 잔고와 주문가능금액을 바꾼다
     def _fill(self, row, count, price):
         code, isBuy = row["stockCode"], row["hogaGb"] == "+매수"
+        self._resetUnknownBuy()
         stock = self.twMyStocks.rows.get(code)
         base = {"stockCode": code, "stockName": row["stockName"], "nowPrice": price, "stockCount": count, "reminingCount": 0}
         message = "{0}({1}) {2:,}주 × {3:,}원 체결 (주문번호 {4}, 남은수량 {5:,}주)".format(
             row["stockName"], code, count, price, row["orderNo"], row["orderCount"] - row["chejanCount"])
 
         if isBuy:
-            self.cash -= self.calcStock({**base, "averagePrice": price})["buyAmount"]
+            self._addCash(-self.calcStock({**base, "averagePrice": price})["buyAmount"])
             oldCount, oldPrice = (stock["stockCount"], stock["averagePrice"]) if stock is not None else (0, 0)
             # 평단가는 올림해서 넣고, 곧이어 오는 잔고 이벤트의 값으로 바꾼다
             averagePrice = math.ceil((oldCount * oldPrice + count * price) / (oldCount + count))
@@ -831,7 +867,8 @@ class TradeEngine:
             self.realEvent.set()
         elif stock is not None:
             trade = self.calcStock({**base, "averagePrice": stock["averagePrice"]})
-            self.cash += trade["nowAmount"]
+            self._addCash(trade["nowAmount"])
+            self.sold.append((code, count, time.monotonic()))
             self.todayProfit += trade["profit"]
             message += " 손익 {0:+,}원({1:+.2f}%)".format(int(trade["profit"]), trade["profitRate"])
             if stock["stockCount"] > count:
@@ -844,6 +881,16 @@ class TradeEngine:
 
         if code in self.balance:
             self._applyBalance(code)
+
+    def _addCash(self, amount):
+        self.cash += amount
+        if self.doubt is not None:  # 확인하는 동안 체결된 금액을 프로그램 밖에서 매도한 금액으로 보지 않는다
+            self.doubt["cash"] += amount
+
+    # 체결을 정상적으로 확인하였다. 이미 매수를 멈췄다면 사용자가 잔고를 확인하고 다시 시작할 때까지 유지한다
+    def _resetUnknownBuy(self):
+        if self.unknownBuy < self.UNKNOWN_COUNT:
+            self.unknownBuy = 0
 
     # 전량매도된 종목은 전략상태(추가매수 횟수 등)도 삭제한다
     def _removeStock(self, code):
@@ -931,10 +978,10 @@ class TradeEngine:
         if wait > 0:
             await asyncio.sleep(wait)
 
-        seq = self.seq
+        seq, balanceInfo = self.seq, {}
         profitDate = datetime.date.today().strftime("%Y%m%d")
         holdings, (cashInfo, _), pendings, profitInfo = await asyncio.gather(
-            self.client.requestList("kt00004", {"qry_tp": "0", "dmst_stex_tp": "KRX"}, "stk_acnt_evlt_prst"),
+            self.client.requestList("kt00004", {"qry_tp": "0", "dmst_stex_tp": "KRX"}, "stk_acnt_evlt_prst", balanceInfo),
             self.client.request("kt00011", {"stk_cd": "005930", "uv": ""}),
             self.client.requestList("ka10075", {"all_stk_tp": "0", "trde_tp": "0", "stk_cd": "", "stex_tp": "0"}, "oso"),
             self._requestProfit(profitDate),
@@ -942,7 +989,7 @@ class TradeEngine:
         await asyncio.sleep(self.SETTLE_SEC)
         if seq != self.seq or not self.subscribed:
             return False
-        self._applySync(holdings, cashInfo, pendings, profitInfo)
+        self._applySync(holdings, balanceInfo, cashInfo, pendings, profitInfo)
         return True
 
     # 당일 실현손익은 화면에 표시만 하므로 실패해도 매매에 영향을 주지 않는다
@@ -953,7 +1000,54 @@ class TradeEngine:
         except (KiwoomError, UncertainError):
             return None
 
-    def _applySync(self, holdings, cashInfo, pendings, profit):
+    # 매도한 기록이 없는데 보유종목이 없어지거나 줄었다면 바로 믿지 않는다. 믿으면 그 종목의 추가매수 자금으로 다른 종목을 사게 된다.
+    # 매수를 멈추고 다시 조회하여, 같은 응답이 이어지고 판 만큼 주문가능금액도 늘었거나 사용자가 다시 시작한 경우에만 받아들인다
+    # held: 서버가 알려준 보유종목, server: 서버의 미체결 목록, cash: 서버의 주문가능금액, 반환값: 기존 잔고를 유지할 종목코드
+    def _checkHoldings(self, held, server, balanceInfo, cash):
+        known = {code: row["stockCount"] for code, row in self.twMyStocks.rows.items()}
+        for no, row in self.twChejanStocks.rows.items():  # 알림을 받지 못했을 뿐 매도주문이 체결되었을 수 있는 수량
+            if row["hogaGb"] == "-매도" and row["stockCode"] in known:
+                known[row["stockCode"]] -= max(0, row["missCount"] - (server[no][3] - server[no][4] if no in server else 0))
+        for order in self.inflight:
+            if order["nOrderType"] == 2 and order["sCode"] in known:
+                known[order["sCode"]] -= order["nQty"]
+        for code, count, soldTime in self.sold:  # 방금 매도한 수량이 서버의 잔고에 늦게 반영되었을 수 있다
+            if code in known and time.monotonic() - soldTime < self.SOLD_SEC:
+                known[code] -= count
+
+        # 보유종목이 없다는 응답은 총매입금액도 0일 때만 정상이다
+        isValid = bool(held) or (str(balanceInfo.get("tot_pur_amt") or "").strip() != "" and toInt(balanceInfo["tot_pur_amt"]) == 0)
+        counts = {code: held[code][2] if code in held else 0 for code in known}
+        lost = {code: counts[code] for code in known if counts[code] < known[code] or not isValid}
+        if isValid and not lost:
+            if self.doubt is not None:
+                self.doubt = None
+                self.log("잔고확인", "보유종목을 확인하였습니다. 매수를 다시 할 수 있습니다.")
+            return set()
+
+        names = ", ".join("{0}({1})".format(self.stockNames.get(code, code), code) for code in lost)
+        if self.doubt is None:
+            self.doubt = {"lost": None, "same": 0, "tries": 0, "cash": self.cash, "isConfirmed": False}
+            self.log("잔고확인", ("매도한 기록이 없는데 서버의 잔고에서 보유종목이 없어지거나 줄었습니다: {0}.".format(names) if lost else
+                              "서버가 보유종목을 알려주지 않았습니다.") + " 매수를 멈추고 다시 조회합니다. 매도는 계속합니다.", "error")
+        doubt = self.doubt
+        if doubt["lost"] != lost:
+            doubt.update({"lost": lost, "same": 0, "isConfirmed": False})
+        doubt["same"] = doubt["same"] + 1 if isValid else 0
+        cash += sum(price * (count - filled) * (1 + self.buyTaxRate) for side, _, price, count, filled in server.values() if side == 1)
+        soldAmount = sum(self.twMyStocks.rows[code]["nowPrice"] * (known[code] - count) for code, count in lost.items())
+        if doubt["same"] >= self.RECHECK_COUNT:
+            if doubt["isConfirmed"] or cash - doubt["cash"] >= soldAmount * 0.5:
+                self.doubt = None
+                self.log("잔고확인", "프로그램 밖에서 매도한 것으로 확인하여 잔고에 반영하였습니다: {0}".format(names))
+                return set()
+            if doubt["same"] == self.RECHECK_COUNT:
+                self.log("잔고확인", self.buyBlock, "error")
+        doubt["tries"] += 1
+        doubt["retry"] = time.monotonic() + self.RECHECK_SEC * doubt["tries"]
+        return set(lost)
+
+    def _applySync(self, holdings, balanceInfo, cashInfo, pendings, profit):
         strategy = self.myStrategy
         oldCount = {code: row["stockCount"] for code, row in self.twMyStocks.rows.items()}
         held = {}
@@ -970,6 +1064,11 @@ class TradeEngine:
                 code, count = stockCode(row.get("stk_cd")), toInt(row.get("ord_qty"))
                 self.setName(code, row.get("stk_nm"))
                 server[no] = (1 if "매수" in kind else 2, code, abs(toInt(row.get("ord_pric"))), count, count - left)
+
+        cash = toInt(cashInfo.get("min_ord_alow_amt"))
+        for code in self._checkHoldings(held, server, balanceInfo, cash):
+            stock = self.twMyStocks.rows[code]
+            held[code] = (stock["averagePrice"], stock["nowPrice"], stock["stockCount"])
 
         # 보유수량의 변화로 주문이 체결되었는지 판단한다
         def isFilled(code, side):
@@ -989,8 +1088,9 @@ class TradeEngine:
             elif isFilled(code, side):
                 self.inflight.remove(order)
                 strategy.orderAccept(code, side)
+                self._resetUnknownBuy()
                 self.log("주문확인", "{0} {1} 주문이 체결된 것을 확인하였습니다.".format(order["sRQName"], SIDE_NAME[side]), "order")
-            else:
+            elif self.doubt is None:  # 잔고를 믿을 수 없는 동안에는 결과를 정하지 않는다
                 self._orderFail(order, KiwoomError("서버에 접수되지 않았습니다."))
 
         # 2. 미체결 목록
@@ -1000,7 +1100,13 @@ class TradeEngine:
                     self.twChejanStocks.delRows(no)
                     self.closed[no] = row["chejanCount"]
                     self.cancelCheck.pop(no, None)
-                else:
+                    self._resetUnknownBuy()
+                elif self.doubt is None:
+                    # 이 프로그램이 신청한 매수주문이 체결도 취소도 확인되지 않고 없어졌다
+                    if row["hogaGb"] == "+매수" and row["screenNo"] and not row["isCancel"] and row["chejanCount"] == 0:
+                        self.unknownBuy += 1
+                        if self.unknownBuy == self.UNKNOWN_COUNT:
+                            self.log("잔고확인", self.buyBlock, "error")
                     self._cancelOrder(no)
         for no, (side, code, price, count, filled) in server.items():
             row = self.twChejanStocks.rows.get(no)
@@ -1029,7 +1135,7 @@ class TradeEngine:
             del strategy.addBuyBase[code]
 
         # 5. 서버의 주문가능금액은 진행중인 매수주문 금액이 빠진 값이고, 전략에서 다시 빼므로 더해 둔다
-        self.cash = toInt(cashInfo.get("min_ord_alow_amt")) + strategy.getBuyingAmount()
+        self.cash = cash + strategy.getBuyingAmount()
         if profit is not None:
             self.todayProfit = profit
 
@@ -1120,6 +1226,9 @@ class TradeEngine:
         for code in [code for code, info in self.balance.items() if now > info[2]]:
             del self.balance[code]
             self.requestSync()
+        if self.doubt is not None and now > self.doubt["retry"]:
+            self.doubt["retry"] = math.inf  # 조회가 끝나면 다음 시각을 새로 정한다
+            self.requestSync()
 
         self._writeLog()
         if now - self.saveTime > self.SAVE_SEC:
@@ -1138,8 +1247,8 @@ class TradeEngine:
             "id"        : self.accountId,
             "name"      : self.name,
             "condition" : self.conditionName,
-            "status"    : {"connected": self.connected, "ready": self.ready, "isRun": self.myStrategy.isRun,
-                           "message": self._runMessage() if self.myStrategy.isRun and self.ready else self.statusMessage},
+            "status"    : {"connected": self.connected, "ready": self.ready, "isRun": self.myStrategy.isRun, "isBlocked": self.buyBlock != "",
+                           "message": self._runMessage() if self.ready and (self.myStrategy.isRun or self.buyBlock) else self.statusMessage},
             "account"   : {
                 "cash": self.cash, "orderable": max(0, int(self.getAccountInfo()["vOrderableAmount"] - self.myStrategy.getBuyingAmount())),
                 "buyAmount": buyAmount, "nowAmount": nowAmount, "profit": nowAmount - buyAmount,
@@ -1150,6 +1259,8 @@ class TradeEngine:
         }
 
     def _runMessage(self):
+        if self.buyBlock:
+            return self.buyBlock
         if self.watchMessage:
             return self.watchMessage
         if self.watchDate != self.today:
