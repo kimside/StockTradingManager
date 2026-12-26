@@ -10,7 +10,7 @@ import unittest
 import aiohttp
 from aiohttp import web
 
-from web.accounts import AccountManager
+from web.accounts import MOCK_DIR, REAL_DIR, AccountManager
 from web.app import WebApp
 from web.fake_kiwoom import FakeKiwoom
 from web.kiwoom_rest import KiwoomClient
@@ -28,7 +28,8 @@ class Office:
     async def __aenter__(self):
         self.temp = tempfile.TemporaryDirectory()
         self.keyDir, self.dataDir = os.path.join(self.temp.name, "keys"), os.path.join(self.temp.name, "data")
-        os.makedirs(self.keyDir)
+        for name in (MOCK_DIR, REAL_DIR):
+            os.makedirs(os.path.join(self.keyDir, name))
         for server in self.servers.values():
             await server.open()
         await self.startManager()
@@ -59,14 +60,14 @@ class Office:
         server = self.servers[key[0]]
         return KiwoomClient(key, server.restUrl, server.socketUrl, interval=0, timeout=2)
 
-    def putKey(self, accountId, key):
+    def putKey(self, accountId, key, folder=MOCK_DIR):
         for kind, text in (("appkey", key), ("appsecret", "secret")):
-            with open(os.path.join(self.keyDir, "{0}_{1}.txt".format(accountId, kind)), "w", encoding="utf-8") as fileData:
+            with open(os.path.join(self.keyDir, folder, "{0}_{1}.txt".format(accountId, kind)), "w", encoding="utf-8") as fileData:
                 fileData.write(text)
 
-    def deleteKey(self, accountId):
+    def deleteKey(self, accountId, folder=MOCK_DIR):
         for kind in ("appkey", "appsecret"):
-            os.remove(os.path.join(self.keyDir, "{0}_{1}.txt".format(accountId, kind)))
+            os.remove(os.path.join(self.keyDir, folder, "{0}_{1}.txt".format(accountId, kind)))
 
     # 키 파일을 넣고 매매할 수 있는 상태까지 기다린다
     async def connect(self, **keys):
@@ -203,6 +204,54 @@ class AccountTest(unittest.IsolatedAsyncioTestCase):
             self.assertIs(o.manager.engines["y"], y)
             self.assertTrue(y.myStrategy.isRun and y.ready)
             self.assertNotIn("8100000111", o.manager.owners)
+
+    # 실전투자 폴더의 키는 보관만 하고 서버로 보내지 않는다. 같은 이름의 모의투자 계좌와도 섞이지 않는다
+    async def test_real_keys_are_only_stored(self):
+        async with Office(a="8100000111", real="8100000911") as o:
+            o.putKey("kim", "real", REAL_DIR)
+            o.putKey("lee", "real2", REAL_DIR)
+            await o.connect(kim="a")
+            self.assertEqual((o.manager.realAccounts, o.manager.notices), (["kim", "lee"], []))
+            self.assertEqual((list(o.manager.engines), o.manager.keys["kim"][0]), (["kim"], "a"))
+            self.assertEqual((o.servers["a"].tokenCount, o.servers["real"].tokenCount), (1, 0))
+            async with o.session.ws_connect("/ws") as ws:
+                state = json.loads((await ws.receive()).data)
+            self.assertEqual((state["realAccounts"], os.path.basename(state["mockDir"]), os.path.basename(state["realDir"])),
+                             (["kim", "lee"], MOCK_DIR, REAL_DIR))
+            self.assertNotIn("real2", json.dumps(state))
+
+            # 짝이 맞지 않는 실전투자 키와, 두 폴더에 모두 넣은 키를 안내한다. 모의투자 거래에는 영향이 없다
+            os.remove(os.path.join(o.keyDir, REAL_DIR, "lee_appsecret.txt"))
+            o.putKey("kim", "a", REAL_DIR)
+            engine = o.manager.engines["kim"]
+            await o.manager.scan()
+            self.assertEqual(o.manager.realAccounts, ["kim"])
+            self.assertIn("실전투자 폴더 - lee: appsecret 파일이 없습니다", o.manager.notices[0])
+            self.assertIn("kim: 같은 App Key가", o.manager.notices[1])
+            self.assertTrue(o.manager.engines["kim"] is engine and engine.ready)
+
+    async def test_key_outside_folders_is_not_used(self):
+        async with Office(a="8100000111") as o:
+            for name in (MOCK_DIR, REAL_DIR):
+                os.rmdir(os.path.join(o.keyDir, name))
+            o.putKey("kim", "a", "")
+            await o.manager.scan()  # 폴더가 없으면 만든다
+            self.assertEqual((o.manager.engines, len(o.manager.notices), o.servers["a"].tokenCount), ({}, 1, 0))
+            self.assertIn("kim_appkey.txt, kim_appsecret.txt: 모의투자 또는 실전투자 폴더로", o.manager.notices[0])
+            for kind in ("appkey", "appsecret"):
+                name = "kim_{0}.txt".format(kind)
+                os.replace(os.path.join(o.keyDir, name), os.path.join(o.keyDir, MOCK_DIR, name))
+            await o.manager.scan()
+            await until(lambda: o.manager.engines["kim"].ready)
+            self.assertEqual(o.manager.notices, [])
+
+    async def test_real_key_in_mock_folder(self):
+        async with Office(a="8100000111") as o:
+            o.servers["a"].isWrongKind = True
+            o.putKey("kim", "a")
+            await o.manager.scan()
+            await until(lambda: "8030" in o.manager.engines["kim"].statusMessage)
+            self.assertIn("실전투자 폴더로 옮기고", o.manager.engines["kim"].statusMessage)
 
     async def test_wrong_account_does_not_block_others(self):
         async with Office(a="8100000111", b="8100000211") as o:

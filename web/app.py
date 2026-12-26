@@ -64,7 +64,8 @@ class WebApp:
         engines = self.manager.engines
         engine = engines.get(accountId) or next(iter(engines.values()), None)
         return {
-            "isDemo": self.isDemo, "keyDir": self.manager.keyDir, "notices": self.manager.notices,
+            "isDemo": self.isDemo, "mockDir": self.manager.mockDir, "realDir": self.manager.realDir,
+            "realAccounts": self.manager.realAccounts, "notices": self.manager.notices,
             "accounts": [row.getSummary() for row in engines.values()], "detail": engine.getState() if engine is not None else None,
         }
 

@@ -33,6 +33,7 @@ API_PATH = {
 RATE_LIMIT = 1700     # 호출한도 초과
 INVALID_TOKEN = 8005  # 유효하지 않은 토큰
 CHANGED_IP = 8010     # 토큰을 발급받은 뒤에 이 PC의 공인 IP가 바뀜
+WRONG_SERVER = 8030   # 모의투자 서버에 실전투자 키를 보냄
 LOGIN_TIMEOUT = 10    # 실시간 서버 로그인 응답 대기시간(초)
 
 
@@ -51,7 +52,7 @@ class UncertainError(Exception):
 KEY_FILE = re.compile(r"(app[ _-]?)?secret([ _-]?key)?|app[ _-]?key", re.IGNORECASE)
 
 
-# keys 폴더의 파일을 계좌별로 묶는다(계좌번호_appkey.txt, 계좌번호_appsecret.txt)
+# 폴더의 키 파일을 계좌별로 묶는다(계좌번호_appkey.txt, 계좌번호_appsecret.txt)
 # 반환값: ({계좌ID: (appkey, appsecret)}, 사용할 수 없는 파일에 대한 안내)
 def loadKeys(keyDir):
     pairs, notices = {}, []
@@ -179,7 +180,10 @@ class KiwoomClient:
             # 상세 오류코드는 메세지 안에 [8005:...] 형태로 들어 있다
             msg = str(data.get("return_msg", "")).strip()
             detail = re.search(r"\[(\d{4})[:\]]", msg)
-            raise KiwoomError(msg or "오류코드 {0}".format(code), int(detail.group(1)) if detail else code)
+            code = int(detail.group(1)) if detail else code
+            if code == WRONG_SERVER:
+                msg += " 실전투자 키이면 실전투자 폴더로 옮기고, 모의투자 키를 모의투자 폴더에 넣어 주세요."
+            raise KiwoomError(msg or "오류코드 {0}".format(code), code)
         return data, resHeaders
 
     async def ensureToken(self, isNew=False):

@@ -9,12 +9,18 @@ import traceback
 from web.engine import TradeEngine
 from web.kiwoom_rest import KiwoomClient, loadKeys
 
+MOCK_DIR = "모의투자"
+REAL_DIR = "실전투자"
+
 
 class AccountManager:
     SCAN_SEC = 2  # 키 폴더를 확인하는 간격
 
     def __init__(self, keyDir, dataDir, createClient=KiwoomClient):
         self.keyDir = keyDir
+        self.mockDir = os.path.join(keyDir, MOCK_DIR)
+        self.realDir = os.path.join(keyDir, REAL_DIR)
+        self.realAccounts = []  # 실전투자 폴더에 보관중인 계좌ID(연결하지 않는다)
         self.dataDir = dataDir
         self.createClient = createClient
         self.engines = {}  # {계좌ID: 매매엔진}
@@ -34,7 +40,7 @@ class AccountManager:
             await asyncio.sleep(self.SCAN_SEC)
 
     async def scan(self):
-        keys, notices = loadKeys(self.keyDir)
+        keys, notices = self._loadKeys()
         for accountId, engine in list(self.engines.items()):
             if keys.get(accountId) == self.keys[accountId]:
                 continue
@@ -52,6 +58,23 @@ class AccountManager:
                     if notices[-1] not in self.notices:  # 2초마다 다시 시도하므로 처음에만 출력한다
                         traceback.print_exc()
         self.notices = notices
+
+    # 모의투자 폴더의 키만 반환한다. 실전투자 폴더의 키는 파일이 올바른지만 확인하고 어느 서버로도 보내지 않는다
+    def _loadKeys(self):
+        for path in (self.mockDir, self.realDir):
+            os.makedirs(path, exist_ok=True)
+        keys, mockNotices = loadKeys(self.mockDir)
+        realKeys, realNotices = loadKeys(self.realDir)
+        self.realAccounts = list(realKeys)
+
+        notices = ["{0} 폴더 - {1}".format(name, text) for name, texts in ((MOCK_DIR, mockNotices), (REAL_DIR, realNotices)) for text in texts]
+        outside = [name for name in sorted(os.listdir(self.keyDir)) if name.lower().endswith(".txt")]
+        if outside:
+            notices.append("{0}: {1} 또는 {2} 폴더로 옮겨 주세요. keys 폴더에 바로 넣은 키는 사용하지 않습니다.".format(", ".join(outside), MOCK_DIR, REAL_DIR))
+        appKeys = {key[0] for key in keys.values()}
+        for accountId in [accountId for accountId, key in realKeys.items() if key[0] in appKeys]:
+            notices.append("{0}: 같은 App Key가 {1} 폴더와 {2} 폴더에 모두 있습니다. 맞는 폴더에만 두세요.".format(accountId, MOCK_DIR, REAL_DIR))
+        return keys, notices
 
     async def add(self, accountId, key):
         engine = TradeEngine(os.path.join(self.dataDir, accountId), accountId)

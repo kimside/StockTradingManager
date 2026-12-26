@@ -85,7 +85,9 @@ function render(next) {
   if (changed("notices", notices)) $("notices").replaceChildren(...notices.map(text => el("li", "", text)));
   $("guide").hidden = accounts.length > 0 && !isGuide;
   $("closeGuide").hidden = !accounts.length;
-  setText("keyDir", all.keyDir);
+  setText("mockDir", all.mockDir);
+  setText("realDir", all.realDir);
+  setText("realAccounts", all.realAccounts.length ? `보관 중인 실전투자 계좌: ${all.realAccounts.join(", ")}` : "보관 중인 실전투자 키가 없습니다.");
 
   drawAccounts();
   $("detail").hidden = !detail;

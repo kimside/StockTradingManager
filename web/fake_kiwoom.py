@@ -75,6 +75,7 @@ class FakeKiwoom:
         self.addresses = {"집"}     # 등록한 IP
         self.tokenAddress = {}      # 토큰을 발급받은 IP
         self.tokenCount = 0         # 토큰을 요청한 횟수
+        self.isWrongKind = False    # 실전투자 키로 접속한 경우
         self.lastCall = {}
         self.tasks = set()
 
@@ -118,6 +119,8 @@ class FakeKiwoom:
         body = await request.json()
         if body.get("appkey") != self.appKey or body.get("grant_type") != "client_credentials":
             return web.json_response({"return_code": 3, "return_msg": "인증에 실패했습니다[8001:App Key와 Secret Key 검증에 실패했습니다]"})
+        if self.isWrongKind:
+            return web.json_response({"return_code": 3, "return_msg": "인증에 실패했습니다[8030:투자구분(실전/모의)이 달라서 Appkey를 사용할수가 없습니다]"})
         self.tokenCount += 1
         if self.address not in self.addresses:
             return web.json_response({"return_code": 3, "return_msg": "인증에 실패했습니다[8050:IP가 등록되지 않았습니다]"})
