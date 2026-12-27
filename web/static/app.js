@@ -72,7 +72,10 @@ function render(next) {
   const { accounts, detail, notices } = all;
   const running = accounts.filter(row => row.status.isRun).length;
 
-  setText("mode", all.isDemo ? "데모 · 가짜 시세" : "모의투자", all.isDemo ? "badge demo" : "badge");
+  const [useName, otherName] = all.isReal ? ["실전투자", "모의투자"] : ["모의투자", "실전투자"];
+  setText("mode", all.isDemo ? "데모 · 가짜 시세" : all.isReal ? "실전투자 · 실제 돈" : useName, all.isDemo ? "badge demo" : all.isReal ? "badge real" : "badge");
+  document.body.classList.toggle("real", all.isReal);
+  document.title = (all.isDemo ? "데모" : useName) + " 자동매매";
   $("server").className = "status " + (accounts.length && accounts.every(row => row.status.ready) ? "ok" : "");
   $("server").lastElementChild.textContent = !accounts.length ? "App Key를 기다리고 있습니다."
     : accounts.length === 1 ? "" : `계좌 ${accounts.length}개 중 ${running}개 실행중`;
@@ -85,9 +88,12 @@ function render(next) {
   if (changed("notices", notices)) $("notices").replaceChildren(...notices.map(text => el("li", "", text)));
   $("guide").hidden = accounts.length > 0 && !isGuide;
   $("closeGuide").hidden = !accounts.length;
-  setText("mockDir", all.mockDir);
-  setText("realDir", all.realDir);
-  setText("realAccounts", all.realAccounts.length ? `보관 중인 실전투자 계좌: ${all.realAccounts.join(", ")}` : "보관 중인 실전투자 키가 없습니다.");
+  for (const node of document.querySelectorAll(".useName")) node.textContent = useName;
+  for (const node of document.querySelectorAll(".otherName")) node.textContent = otherName;
+  setText("keyTab", all.isReal ? "계좌 App Key 관리" : "모의투자 App Key 관리");
+  setText("useDir", all.useDir);
+  setText("otherDir", all.otherDir);
+  setText("otherAccounts", all.otherAccounts.length ? `보관 중인 ${otherName} 계좌: ${all.otherAccounts.join(", ")}` : `보관 중인 ${otherName} 키가 없습니다.`);
 
   drawAccounts();
   $("detail").hidden = !detail;
@@ -271,7 +277,7 @@ const isTrailing = v => v.currentTab === 0, isStopLoss = v => v.currentTab === 1
 const FIELDS = [
   ["계좌", [["accountName", "계좌 이름", "text", "비워 두면 계좌번호 끝 4자리로 표시합니다."]]],
   ["자금", [
-    ["vCapitalLimit", "사용할 최대 금액", "원", "모의계좌에 돈이 더 있어도 이 금액까지만 매수합니다. 0이면 제한하지 않습니다."],
+    ["vCapitalLimit", "사용할 최대 금액", "원", "계좌에 돈이 더 있어도 이 금액까지만 매수합니다. 0이면 제한하지 않습니다."],
     ["vTradeMaxCount", "최대 종목 수", "종목", "보유종목과 매수 진행중인 종목을 합친 수입니다."],
     ["vBuyRate", "신규매수 금액", [[false, "금액지정"], [true, "비율지정"]]],
     ["vBuyAmountValue", "1종목 신규매수 금액", "원", null, v => !v.vBuyRate],
@@ -365,7 +371,26 @@ $("settingForm").onsubmit = async event => {
   }
 };
 
-$("run").onclick = event => (state.status.isRun ? action(event.target, "stop") : action(event.target, "start", { seq: $("condition").value }));
+// 실전투자는 시작할 때마다 실제 돈으로 거래할 내용을 보여 주고 확인받는다
+function confirmReal() {
+  const { settings: s, stocks } = state;
+  return confirm([
+    "[실전투자] 실제 돈으로 자동매매를 시작합니다.", "",
+    `계좌: ${state.name}`,
+    `종목을 고르는 방식: ${$("condition").selectedOptions[0]?.textContent ?? "-"}`,
+    `사용할 최대 금액: ${s.vCapitalLimit ? won(s.vCapitalLimit) + "원" : "제한 없음(계좌의 모든 돈)"}`,
+    `1종목 신규매수 금액: ${s.vBuyRate ? s.vBuyRateValue + "%" : won(s.vBuyAmountValue) + "원"} · 최대 ${s.vTradeMaxCount}종목`, "",
+    "손절하지 않습니다. 떨어지면 추가매수하고, 돈이 부족하면 오를 때까지 보유합니다.",
+    stocks.length ? `지금 이 계좌에 있는 ${stocks.length}종목도 추가매수하고 팝니다: ${stocks.map(row => row.stockName).join(", ")}`
+      : "이 계좌에서 직접 산 종목도 추가매수하고 팝니다.", "",
+    "시작할까요?",
+  ].join("\n"));
+}
+
+$("run").onclick = event => {
+  if (state.status.isRun) action(event.target, "stop");
+  else if (!all.isReal || confirmReal()) action(event.target, "start", { seq: $("condition").value, isConfirmed: all.isReal });
+};
 $("reload").onclick = event => action(event.target, "conditions");
 $("unbanAll").onclick = event => action(event.target, "unban");
 $("stopAll").onclick = () => post("stopAll").catch(error => toast(error.message));

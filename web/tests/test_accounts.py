@@ -3,27 +3,33 @@ import contextlib
 import io
 import json
 import os
+import re
 import socket
 import tempfile
 import unittest
+from unittest import mock
 
 import aiohttp
 from aiohttp import web
 
+from web import app
 from web.accounts import MOCK_DIR, REAL_DIR, AccountManager
 from web.app import WebApp
 from web.fake_kiwoom import FakeKiwoom
 from web.kiwoom_rest import KiwoomClient
 from web.tests.helper import ALWAYS, CODE, until
 
-ONE = {CODE: ("가상전자", 10000)}
+OTHER = "100020"
+TWO = {CODE: ("가상전자", 10000), OTHER: ("가상바이오", 10000)}
 
 
 class Office:
     """계좌별 가상 서버와 키 폴더, 웹서버를 함께 실행한다. App Key의 이름으로 접속할 가상 서버를 정한다"""
 
-    def __init__(self, **servers):
-        self.servers = {name: FakeKiwoom(ONE, appKey=name, accountNo=no) for name, no in servers.items()}
+    def __init__(self, isReal=False, **servers):
+        self.isReal = isReal
+        self.folder = REAL_DIR if isReal else MOCK_DIR
+        self.servers = {name: FakeKiwoom(TWO, appKey=name, accountNo=no) for name, no in servers.items()}
 
     async def __aenter__(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -36,7 +42,7 @@ class Office:
         return self
 
     async def startManager(self):
-        self.manager = AccountManager(self.keyDir, self.dataDir, self.createClient)
+        self.manager = AccountManager(self.keyDir, self.dataDir, self.createClient, self.isReal)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -58,9 +64,10 @@ class Office:
 
     def createClient(self, key):
         server = self.servers[key[0]]
-        return KiwoomClient(key, server.restUrl, server.socketUrl, interval=0, timeout=2)
+        return KiwoomClient(key, server.restUrl, server.socketUrl, interval=0, timeout=2, isReal=self.isReal)
 
-    def putKey(self, accountId, key, folder=MOCK_DIR):
+    def putKey(self, accountId, key, folder=None):
+        folder = self.folder if folder is None else folder
         for kind, text in (("appkey", key), ("appsecret", "secret")):
             with open(os.path.join(self.keyDir, folder, "{0}_{1}.txt".format(accountId, kind)), "w", encoding="utf-8") as fileData:
                 fileData.write(text)
@@ -83,12 +90,12 @@ class Office:
             return (await response.json()).get("error")
 
     # 계좌에 연결된 가상 서버에서 시세를 보낸다(전략은 체결이 50건 넘게 쌓여야 매수한다)
-    async def ticks(self, accountId, price):
+    async def ticks(self, accountId, price, code=CODE):
         engine = self.manager.engines[accountId]
         server = self.servers[self.manager.keys[accountId][0]]
-        await until(lambda: CODE in engine.stockNames and any(("0B", CODE) in items for items in server.sockets.values()))
+        await until(lambda: code in engine.stockNames and any(("0B", code) in items for items in server.sockets.values()))
         for _ in range(60):
-            server.trade(CODE, price, 10)
+            server.trade(code, price, 10)
         await asyncio.sleep(0.1)
 
 
@@ -104,10 +111,10 @@ class AccountTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(await o.post("start", account=accountId, seq="0"))
             self.assertEqual([engine.myStrategy.isRun for engine in engines.values()], [True, True, False])
 
-            # 같은 종목을 각자 자기 계좌에서 설정한 금액만큼 산다
-            await asyncio.gather(o.ticks("a", 10000), o.ticks("b", 10000))
-            await until(lambda: CODE in engines["a"].twMyStocks.rows and CODE in engines["b"].twMyStocks.rows)
-            self.assertEqual([server.holdings.get(CODE, [0])[0] for server in o.servers.values()], [4, 8, 0])
+            # 각자 자기 계좌에서 설정한 금액만큼 산다
+            await asyncio.gather(o.ticks("a", 10000), o.ticks("b", 10000, OTHER))
+            await until(lambda: CODE in engines["a"].twMyStocks.rows and OTHER in engines["b"].twMyStocks.rows)
+            self.assertEqual([{code: row[0] for code, row in server.holdings.items()} for server in o.servers.values()], [{CODE: 4}, {OTHER: 8}, {}])
             self.assertFalse(o.servers["c"].orders)
             self.assertFalse(engines["c"].twMyStocks.rows or engines["c"].appSettings.orderList)
 
@@ -116,8 +123,8 @@ class AccountTest(unittest.IsolatedAsyncioTestCase):
             await o.servers["a"].dropSockets()
             await until(lambda: not engines["a"].ready)
             self.assertTrue(engines["b"].ready)
-            await o.ticks("b", 8900)  # 추가매수(보유수량의 2배)
-            await until(lambda: engines["b"].twMyStocks.rows[CODE]["stockCount"] == 24)
+            await o.ticks("b", 8900, OTHER)  # 추가매수(보유수량의 2배)
+            await until(lambda: engines["b"].twMyStocks.rows[OTHER]["stockCount"] == 24)
             self.assertEqual(o.servers["a"].holdings[CODE][0], 4)
 
             self.assertIsNone(await o.post("stop", account="b"))
@@ -126,6 +133,58 @@ class AccountTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await o.post("stopAll"))
             self.assertFalse(any(engine.myStrategy.isRun for engine in engines.values()))
             self.assertFalse(sum((server.violations for server in o.servers.values()), []))
+
+    async def test_stock_of_other_account_is_not_bought(self):
+        async with Office(a="8100000111", b="8100000211") as o:
+            await o.connect(a="a", b="b")
+            a, b = o.manager.engines["a"], o.manager.engines["b"]
+            for accountId in ("a", "b"):
+                self.assertIsNone(await o.post("settings", account=accountId, vTradeMaxCount=2, **ALWAYS))
+                self.assertIsNone(await o.post("start", account=accountId, seq="0"))
+            # 두 계좌에 같은 신호가 동시에 나와도 한 계좌만 산다
+            await asyncio.gather(o.ticks("a", 10000), o.ticks("b", 10000))
+            await until(lambda: len(a.twMyStocks.rows) + len(b.twMyStocks.rows) == 1)
+            await asyncio.gather(o.ticks("a", 10000), o.ticks("b", 10000))
+            owner, other = ("a", "b") if a.twMyStocks.rows else ("b", "a")
+            self.assertFalse(o.servers[other].requests and any(apiId == "kt10000" for apiId, _ in o.servers[other].requests))
+            self.assertFalse(o.manager.engines[other].appSettings.orderList)
+
+            # 다른 종목은 사고, 보유한 계좌의 추가매수는 막지 않는다
+            await o.ticks(other, 10000, OTHER)
+            await until(lambda: OTHER in o.manager.engines[other].twMyStocks.rows)
+            await o.ticks(owner, 8900)
+            await until(lambda: o.manager.engines[owner].twMyStocks.rows[CODE]["stockCount"] == 12)
+            # 보유하던 계좌가 모두 팔면 살 수 있다
+            o.servers[owner].userOrder(2, CODE, 12, 8900)
+            await until(lambda: CODE not in o.manager.engines[owner].twMyStocks.rows)
+            await o.ticks(other, 8900)
+            await until(lambda: CODE in o.manager.engines[other].twMyStocks.rows)
+
+    # 실전투자로 실행하면 실전투자 폴더의 키만 사용하고, 확인하지 않으면 시작하지 않는다
+    async def test_real_mode(self):
+        async with Office(isReal=True, a="8100000111", mock="8100000911") as o:
+            o.putKey("lee", "mock", MOCK_DIR)
+            await o.connect(kim="a")
+            engine = o.manager.engines["kim"]
+            self.assertEqual((list(o.manager.engines), o.manager.otherAccounts, o.servers["mock"].tokenCount), (["kim"], ["lee"], 0))
+            self.assertEqual((engine.buyTaxRate, engine.sellTaxRate, engine.taxRate), (0.00015, 0.00015, 0.002))
+            self.assertIn("실전투자 서버에 연결", engine.statusMessage)
+            async with o.session.ws_connect("/ws") as ws:
+                state = json.loads((await ws.receive()).data)
+            self.assertEqual((state["isReal"], os.path.basename(state["useDir"]), os.path.basename(state["otherDir"])), (True, REAL_DIR, MOCK_DIR))
+
+            self.assertIsNone(await o.post("settings", account="kim", **ALWAYS))
+            for body in ({}, {"isConfirmed": False}, {"isConfirmed": "true"}, {"isConfirmed": 1}):
+                self.assertIn("확인한 뒤에", await o.post("start", account="kim", seq="0", **body))
+            self.assertFalse(engine.myStrategy.isRun or any(apiId.startswith("kt100") for apiId, _ in o.servers["a"].requests))
+            self.assertIsNone(await o.post("start", account="kim", seq="0", isConfirmed=True))
+            await o.ticks("kim", 10000)
+            await until(lambda: CODE in engine.twMyStocks.rows)
+
+            o.servers["a"].isWrongKind, engine.client.token = True, None
+            await o.servers["a"].dropSockets()
+            await until(lambda: "8030" in engine.statusMessage)
+            self.assertIn("모의투자 키이면 모의투자 폴더로", engine.statusMessage)
 
     async def test_request_needs_account(self):
         async with Office(a="8100000111", b="8100000211") as o:
@@ -211,13 +270,13 @@ class AccountTest(unittest.IsolatedAsyncioTestCase):
             o.putKey("kim", "real", REAL_DIR)
             o.putKey("lee", "real2", REAL_DIR)
             await o.connect(kim="a")
-            self.assertEqual((o.manager.realAccounts, o.manager.notices), (["kim", "lee"], []))
+            self.assertEqual((o.manager.otherAccounts, o.manager.notices), (["kim", "lee"], []))
             self.assertEqual((list(o.manager.engines), o.manager.keys["kim"][0]), (["kim"], "a"))
             self.assertEqual((o.servers["a"].tokenCount, o.servers["real"].tokenCount), (1, 0))
             async with o.session.ws_connect("/ws") as ws:
                 state = json.loads((await ws.receive()).data)
-            self.assertEqual((state["realAccounts"], os.path.basename(state["mockDir"]), os.path.basename(state["realDir"])),
-                             (["kim", "lee"], MOCK_DIR, REAL_DIR))
+            self.assertEqual((state["isReal"], state["otherAccounts"], os.path.basename(state["useDir"]), os.path.basename(state["otherDir"])),
+                             (False, ["kim", "lee"], MOCK_DIR, REAL_DIR))
             self.assertNotIn("real2", json.dumps(state))
 
             # 짝이 맞지 않는 실전투자 키와, 두 폴더에 모두 넣은 키를 안내한다. 모의투자 거래에는 영향이 없다
@@ -225,7 +284,7 @@ class AccountTest(unittest.IsolatedAsyncioTestCase):
             o.putKey("kim", "a", REAL_DIR)
             engine = o.manager.engines["kim"]
             await o.manager.scan()
-            self.assertEqual(o.manager.realAccounts, ["kim"])
+            self.assertEqual(o.manager.otherAccounts, ["kim"])
             self.assertIn("실전투자 폴더 - lee: appsecret 파일이 없습니다", o.manager.notices[0])
             self.assertIn("kim: 같은 App Key가", o.manager.notices[1])
             self.assertTrue(o.manager.engines["kim"] is engine and engine.ready)
@@ -294,6 +353,28 @@ class AccountTest(unittest.IsolatedAsyncioTestCase):
                     state = await detail(accountId)
                     self.assertEqual([row["id"] for row in state["accounts"]], ["a", "b"])
                 self.assertNotIn("secret", json.dumps(state))
+
+
+class RunTest(unittest.TestCase):
+    # 실행 방법에 따라 서버, 저장 위치, 주소가 모두 나뉜다
+    def test_run_options(self):
+        def run(*options):
+            seen = []
+
+            def manager(keyDir, dataDir, isReal):
+                seen.extend([os.path.relpath(dataDir, app.DATA_DIR), isReal])
+                raise OSError
+
+            with mock.patch.object(app, "AccountManager", manager), mock.patch("sys.argv", ["app", *options]), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    app.main()
+            return seen + [re.search(r"127.0.0.1:(\d+)", str(error.exception)).group(1) if seen else error.exception.code]
+
+        self.assertEqual(run(), [".", False, "8765"])
+        self.assertEqual(run("--real"), [REAL_DIR, True, "8766"])
+        self.assertEqual(run("--real", "--port", "9000"), [REAL_DIR, True, "9000"])
+        self.assertEqual(run("--real", "--demo"), [2])
 
 
 if __name__ == "__main__":

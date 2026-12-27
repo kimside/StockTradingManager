@@ -1,4 +1,4 @@
-"""키움 REST API 연결(모의투자 전용): 토큰, 호출한도, 조회/주문, 실시간 WebSocket"""
+"""키움 REST API 연결: 토큰, 호출한도, 조회/주문, 실시간 WebSocket"""
 import asyncio
 import datetime
 import json
@@ -10,10 +10,8 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-# 모의투자 서버만 사용한다. 실전투자 주소(api.kiwoom.com)는 의도적으로 넣지 않았다
-REST_URL = "https://mockapi.kiwoom.com"
-SOCKET_URL = "wss://mockapi.kiwoom.com:10000"
-ALLOW_HOSTS = ("mockapi.kiwoom.com", "127.0.0.1")  # 127.0.0.1은 데모/테스트용 가상 서버
+MOCK_HOST = "mockapi.kiwoom.com"
+REAL_HOST = "api.kiwoom.com"
 
 API_PATH = {
     "ka00001": "/api/dostk/acnt",     # 계좌번호조회
@@ -33,7 +31,7 @@ API_PATH = {
 RATE_LIMIT = 1700     # 호출한도 초과
 INVALID_TOKEN = 8005  # 유효하지 않은 토큰
 CHANGED_IP = 8010     # 토큰을 발급받은 뒤에 이 PC의 공인 IP가 바뀜
-WRONG_SERVER = 8030   # 모의투자 서버에 실전투자 키를 보냄
+WRONG_SERVER = 8030   # 모의투자 서버에 실전투자 키를 보냈거나 그 반대
 LOGIN_TIMEOUT = 10    # 실시간 서버 로그인 응답 대기시간(초)
 
 
@@ -113,10 +111,14 @@ class KiwoomClient:
     IDLE_SEC = 30   # 이 시간 동안 아무것도 받지 못하면 연결이 살아 있는지 확인한다
     PROBE_SEC = 10  # 확인 요청의 응답을 기다리는 시간
 
-    def __init__(self, keys, restUrl=REST_URL, socketUrl=SOCKET_URL, interval=1.1, timeout=10):
+    # isReal이 아니면 어떤 경우에도 실전투자 서버에 연결하지 않는다
+    def __init__(self, keys, restUrl=None, socketUrl=None, interval=1.1, timeout=10, isReal=False):
+        host = REAL_HOST if isReal else MOCK_HOST
+        self.modeName, self.otherName = ("실전투자", "모의투자") if isReal else ("모의투자", "실전투자")
+        restUrl, socketUrl = restUrl or "https://" + host, socketUrl or "wss://{0}:10000".format(host)
         for url in (restUrl, socketUrl):
-            if urlsplit(url).hostname not in ALLOW_HOSTS:
-                raise ValueError("모의투자 서버가 아닌 주소는 사용할 수 없습니다: {0}".format(url))
+            if urlsplit(url).hostname not in (host, "127.0.0.1"):  # 127.0.0.1은 데모/테스트용 가상 서버
+                raise ValueError("{0} 서버가 아닌 주소는 사용할 수 없습니다: {1}".format(self.modeName, url))
 
         self.appKey, self.secretKey = keys
         self.restUrl = restUrl
@@ -182,7 +184,7 @@ class KiwoomClient:
             detail = re.search(r"\[(\d{4})[:\]]", msg)
             code = int(detail.group(1)) if detail else code
             if code == WRONG_SERVER:
-                msg += " 실전투자 키이면 실전투자 폴더로 옮기고, 모의투자 키를 모의투자 폴더에 넣어 주세요."
+                msg += " {1} 키이면 {1} 폴더로 옮기고, {0} 키를 {0} 폴더에 넣어 주세요.".format(self.modeName, self.otherName)
             raise KiwoomError(msg or "오류코드 {0}".format(code), code)
         return data, resHeaders
 
@@ -308,7 +310,7 @@ class KiwoomClient:
         while not self.closing:
             connectTask = None
             try:
-                self.onStatus("모의투자 서버에 연결하고 있습니다.")
+                self.onStatus("{0} 서버에 연결하고 있습니다.".format(self.modeName))
                 await self.onLogin()
                 token = await self.ensureToken()
                 async with self.session.ws_connect(self.socketUrl + self.socketPaths[0], max_msg_size=0,
@@ -323,7 +325,7 @@ class KiwoomClient:
                         if msg.type != aiohttp.WSMsgType.TEXT:
                             break
                         await self._dispatch(ws, json.loads(msg.data))
-                self.onStatus("모의투자 서버와 연결이 끊어졌습니다. 다시 연결합니다.")
+                self.onStatus("{0} 서버와 연결이 끊어졌습니다. 다시 연결합니다.".format(self.modeName))
             except (KiwoomError, UncertainError) as e:
                 self.onStatus("연결 실패: {0}".format(e))
             except (aiohttp.ClientError, ConnectionError, asyncio.TimeoutError, ValueError) as e:

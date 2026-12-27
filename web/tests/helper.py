@@ -21,7 +21,10 @@ async def until(check, timeout=8, message="기다리던 상태가 되지 않았�
 class Bench:
     """가상 서버와 매매엔진을 함께 실행한다"""
 
-    def __init__(self, dataDir=None, settings=None, engineTimes=None, clientOptions=None, **serverOptions):
+    def __init__(self, dataDir=None, settings=None, engineTimes=None, clientOptions=None, isReal=False, **serverOptions):
+        self.isReal = isReal
+        if isReal:
+            serverOptions["feeRate"] = TradeEngine.REAL_FEE_RATE
         self.temp = tempfile.TemporaryDirectory() if dataDir is None else None
         self.dataDir = dataDir or self.temp.name
         self.settings = {**ALWAYS, **(settings or {})}
@@ -35,12 +38,12 @@ class Bench:
         return self
 
     async def startEngine(self):
-        self.engine = TradeEngine(self.dataDir)
+        self.engine = TradeEngine(self.dataDir, isReal=self.isReal)
         for key, value in self.engineTimes.items():
             setattr(self.engine, key, value)
         self.engine.applySettings(self.settings)
         self.client = KiwoomClient(("demo", "demo"), self.server.restUrl, self.server.socketUrl,
-                                   **{"interval": 0, "timeout": 2, **self.clientOptions})
+                                   **{"interval": 0, "timeout": 2, "isReal": self.isReal, **self.clientOptions})
         await self.engine.open(self.client)
         await until(lambda: self.engine.ready and self.engine.conditions)
         return self.engine
@@ -52,7 +55,7 @@ class Bench:
             self.temp.cleanup()
 
     async def run(self, seq="0"):
-        await self.engine.start(seq)
+        await self.engine.start(seq, self.isReal)
         await until(lambda: ("0B", CODE) in next(iter(self.server.sockets.values())) and CODE in self.engine.stockNames)
 
     # 같은 가격의 체결을 여러 번 보내 순간체결강도를 만든다

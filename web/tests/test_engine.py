@@ -50,6 +50,25 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
             await until(lambda: not b.difference())
             self.assertEqual(b.server.violations, [])
 
+    # 실전투자는 수수료가 낮아 더 낮은 가격에서도 순수익 1.5%가 된다. 모의투자는 같은 가격에 팔지 않는다
+    async def test_real_fee(self):
+        for isReal in (False, True):
+            async with Bench(stocks={CODE: ("가상전자", 10000)}, settings={"vBuyAmountValue": 500000, "currentTab": 1}, isReal=isReal) as b:
+                await b.run()
+                await b.ticks(10000, 10)
+                await until(lambda: CODE in b.engine.twMyStocks.rows)
+                row = b.engine.getState()["stocks"][0]
+                self.assertEqual(row["sellPrice"], 10180 if isReal else 10250)
+                await b.ticks(10160, -10)
+                self.assertFalse(b.orders("kt10001"))
+                await b.ticks(10180, -10)
+                if isReal:
+                    await until(lambda: CODE not in b.engine.twMyStocks.rows)
+                    self.assertGreaterEqual(b.server.trades[-1]["net"], 1.5)
+                else:
+                    self.assertFalse(b.orders("kt10001"))
+                self.assertEqual((b.difference(), b.server.violations), ([], []))
+
     async def test_never_sells_at_loss(self):
         async with Bench(stocks=ONE, settings={"vtsTouchDivideBuyActive": False}) as b:
             await self.buy(b)
@@ -445,12 +464,17 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
 
 
 class SafetyTest(unittest.TestCase):
-    def test_only_mock_server(self):
-        for url in ("https://api.kiwoom.com", "https://mockapi.kiwoom.com.example.com", "https://example.com"):
-            with self.assertRaises(ValueError):
-                KiwoomClient(("a", "b"), restUrl=url)
-            with self.assertRaises(ValueError):
-                KiwoomClient(("a", "b"), socketUrl=url.replace("https", "wss"))
+    # 실전투자로 실행하지 않으면 실전투자 서버에, 실전투자로 실행하면 모의투자 서버에 연결하지 않는다
+    def test_server_address(self):
+        for isReal, host, other in ((False, "mockapi.kiwoom.com", "api.kiwoom.com"), (True, "api.kiwoom.com", "mockapi.kiwoom.com")):
+            client = KiwoomClient(("a", "b"), isReal=isReal)
+            self.assertEqual((client.restUrl, client.socketUrl), ("https://" + host, "wss://{0}:10000".format(host)))
+            for name in (other, host + ".example.com", "example.com"):
+                with self.assertRaises(ValueError):
+                    KiwoomClient(("a", "b"), restUrl="https://" + name, isReal=isReal)
+                with self.assertRaises(ValueError):
+                    KiwoomClient(("a", "b"), socketUrl="wss://" + name, isReal=isReal)
+        self.assertIn("mockapi", KiwoomClient(("a", "b")).restUrl)
 
     def test_settings_validation(self):
         settings = AppSettings()

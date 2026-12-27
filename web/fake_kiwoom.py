@@ -11,7 +11,7 @@ from aiohttp import WSMsgType, web
 
 from web.picker import ETF_CODES
 
-BUY_FEE = SELL_FEE = 0.0035
+MOCK_FEE = 0.0035
 TAX = 0.002
 
 STOCKS = {
@@ -39,7 +39,8 @@ def fee(amount, rate):
 
 class FakeKiwoom:
     # faults: 오류상황별 발생확률(0~1)
-    def __init__(self, stocks=None, cash=10000000, seed=None, faults=None, cancelMode="confirm", isAuto=False, tickSec=0.02, stepRate=0.0025, flip=0.008, bias=0.85, accountNo="8100000011", appKey="demo"):
+    def __init__(self, stocks=None, cash=10000000, seed=None, faults=None, cancelMode="confirm", isAuto=False, tickSec=0.02, stepRate=0.0025, flip=0.008, bias=0.85, accountNo="8100000011", appKey="demo", feeRate=MOCK_FEE):
+        self.feeRate = feeRate
         self.accountNo = accountNo
         self.appKey = appKey
         self.random = random.Random(seed)
@@ -175,7 +176,7 @@ class FakeKiwoom:
         } for code, (count, amount) in self.holdings.items()]}
 
     def reserved(self):
-        return sum(int(o["left"] * o["price"] * (1 + BUY_FEE)) for o in self.orders.values() if o["side"] == 1 and o["left"] > 0)
+        return sum(int(o["left"] * o["price"] * (1 + self.feeRate)) for o in self.orders.values() if o["side"] == 1 and o["left"] > 0)
 
     def _kt00011(self, body):
         return {"min_ord_alow_amt": str(int(self.cash - self.reserved())).zfill(12)}
@@ -245,7 +246,7 @@ class FakeKiwoom:
         if side == 1:
             if opened:
                 self.violations.append("중복 매수주문 {0}".format(code))
-            if price * count * (1 + BUY_FEE) > self.cash - self.reserved() + 10:
+            if price * count * (1 + self.feeRate) > self.cash - self.reserved() + 10:
                 self.violations.append("현금 초과 매수 {0}".format(code))
                 raise ValueError("매수증거금이 부족합니다")
         else:
@@ -296,8 +297,8 @@ class FakeKiwoom:
 
     def netRate(self, averagePrice, price, count):
         buy, sell = averagePrice * count, price * count
-        buy += fee(buy, BUY_FEE)
-        sell -= fee(sell, SELL_FEE) + int(sell * TAX)
+        buy += fee(buy, self.feeRate)
+        sell -= fee(sell, self.feeRate) + int(sell * TAX)
         return (sell - buy) / buy * 100
 
     def _match(self, order):
@@ -317,14 +318,14 @@ class FakeKiwoom:
         order["filled"] += count
         trade = {"side": order["side"], "code": code, "count": count, "price": price}
         if order["side"] == 1:
-            self.cash -= count * price + fee(count * price, BUY_FEE)
+            self.cash -= count * price + fee(count * price, self.feeRate)
             self.holdings[code] = (held + count, amount + count * price)
         else:
             averagePrice = amount / held
             trade["net"] = self.netRate(averagePrice, price, order["count"])
-            sell = count * price - fee(count * price, SELL_FEE) - int(count * price * TAX)
+            sell = count * price - fee(count * price, self.feeRate) - int(count * price * TAX)
             self.cash += sell
-            self.profit += sell - averagePrice * count - fee(averagePrice * count, BUY_FEE)
+            self.profit += sell - averagePrice * count - fee(averagePrice * count, self.feeRate)
             if held > count:
                 self.holdings[code] = (held - count, amount - averagePrice * count)
             else:

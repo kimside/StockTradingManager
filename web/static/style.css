@@ -34,6 +34,8 @@ button.small { min-height: 26px; padding: 0 8px; font-size: 12px; margin-left: a
 header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 10px 20px; background: var(--surface); border-bottom: 1px solid var(--line); }
 .brand { display: flex; align-items: center; gap: 8px; }
 .badge { border: 1px solid var(--ink2); border-radius: 4px; padding: 0 6px; font-size: 12px; }
+.badge.real { background: var(--bad); border-color: var(--bad); color: #fff; font-weight: 600; }
+body.real header { border-top: 6px solid var(--bad); }
 .badge.demo { background: var(--warn); border-color: var(--warn); color: #191919; font-weight: 600; }
 .status { display: flex; align-items: center; gap: 6px; flex: 1 1 220px; color: var(--ink2); font-size: 13px; }
 .status i { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }

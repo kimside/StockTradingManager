@@ -1,4 +1,4 @@
-"""자동매매 엔진: 기존 매매전략(InfiniteStrategy)을 키움 REST API(모의투자)에 연결한다
+"""자동매매 엔진: 기존 매매전략(InfiniteStrategy)을 키움 REST API에 연결한다
 
 전략 코드는 PyQt 버전과 같은 파일을 그대로 사용하고, 이 엔진이 메인화면(parent) 역할을 대신한다.
 보유수량은 주문번호별 누적체결량의 차이로만 바꾸므로, 같은 이벤트를 두 번 받거나 순서가 바뀌어도 결과가 같다.
@@ -78,6 +78,7 @@ class TradeEngine:
     buyTaxRate = 0.0035
     sellTaxRate = 0.0035
     taxRate = 0.002
+    REAL_FEE_RATE = 0.00015  # 실전투자 수수료(매수/매도 각 0.015%, 기존 프로그램과 같은 값). 세금은 같다
 
     SYNC_SEC = 60         # 서버 잔고와 정기적으로 맞추는 간격
     UNCERTAIN_SEC = 3     # 응답을 받지 못한 주문이 서버에 반영될 때까지 기다리는 시간
@@ -91,13 +92,17 @@ class TradeEngine:
     UNKNOWN_COUNT = 3     # 체결도 취소도 확인되지 않은 매수주문이 이 횟수만큼 이어지면 매수를 멈춘다
     RETRY_SEC = 60        # 감시할 종목을 찾지 못했을 때 다시 시도하는 간격
 
-    def __init__(self, dataDir, accountId="default"):
+    def __init__(self, dataDir, accountId="default", isReal=False):
         self.dataDir = dataDir
         self.accountId = accountId
+        self.isReal = isReal
+        if isReal:
+            self.buyTaxRate = self.sellTaxRate = self.REAL_FEE_RATE
         self.customName = ""  # 사용자가 정한 계좌 이름
         self.accountNo = ""   # 이번 실행에서 확인한 계좌번호
         self.savedNo = ""     # 저장된 매매상태의 계좌번호
         self.claimAccount = lambda engine, accountNo: None  # 같은 계좌를 거래하는 다른 엔진이 있으면 그 이름을 반환한다
+        self.isHeldByOther = lambda engine, code: False  # 다른 계좌가 보유하거나 매수중인 종목인지
         self.client = None
         self.tasks = set()
 
@@ -424,7 +429,7 @@ class TradeEngine:
 
     async def _onConnect(self):
         self.connected = True
-        self._onStatus("모의투자 서버에 연결되었습니다.")
+        self._onStatus("{0} 서버에 연결되었습니다.".format(self.client.modeName))
         try:
             while True:
                 try:
@@ -565,10 +570,13 @@ class TradeEngine:
                     del self.conStocks[oldCode]
             self.realEvent.set()
 
-    async def start(self, seq):
+    # isConfirmed: 실제 돈으로 거래한다는 안내를 사용자가 확인했는지(실전투자에서만 필요하다)
+    async def start(self, seq, isConfirmed=False):
         async with self.runLock:
             if self.myStrategy.isRun:
                 raise ValueError("이미 자동매매가 실행중입니다.")
+            if self.isReal and isConfirmed is not True:
+                raise ValueError("실전투자는 화면의 안내를 확인한 뒤에 시작할 수 있습니다.")
             if not self.ready:
                 raise ValueError("서버 연결과 잔고 조회가 끝난 뒤에 시작할 수 있습니다.")
             names = [row["name"] for row in self._watchModes() if row["seq"] == str(seq)]
@@ -671,7 +679,7 @@ class TradeEngine:
                 "f15": str(toInt(values.get("15"))), "f228": values.get("228", "0"),
             }
             self.myStrategy.dataAnalysis(obj)
-            if code in self.conStocks and not self.buyBlock:
+            if code in self.conStocks and not self.buyBlock and not self.isHeldByOther(self, code):
                 self.myStrategy.buyStrategy(obj)
             if stock is not None and stock["averagePrice"] > 0:
                 self.myStrategy.sellStrategy(obj)
@@ -1141,7 +1149,7 @@ class TradeEngine:
 
         if not self.ready:
             self.ready = True
-            self._onStatus("모의투자 서버에 연결되었습니다. 잔고 조회를 마쳤습니다.")
+            self._onStatus("{0} 서버에 연결되었습니다. 잔고 조회를 마쳤습니다.".format(self.client.modeName))
         self.realEvent.set()
         self.save()
 

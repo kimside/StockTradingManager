@@ -1,6 +1,6 @@
-"""모의투자 전용 자동매매 웹버전
+"""자동매매 웹버전. --real을 붙이지 않으면 모의투자 서버에만 연결한다
 
-실행: python -m web.app [--port 8765] [--demo] [--no-browser]
+실행: python -m web.app [--real | --demo] [--port 8765] [--no-browser]
 이 PC(127.0.0.1)에서만 접속할 수 있고, App Key는 서버에만 두고 브라우저로 보내지 않는다.
 """
 import argparse
@@ -13,7 +13,7 @@ import webbrowser
 
 from aiohttp import WSMsgType, web
 
-from web.accounts import AccountManager
+from web.accounts import REAL_DIR, AccountManager
 from web.fake_kiwoom import DEMO_STOCKS, FakeKiwoom
 from web.kiwoom_rest import KiwoomClient, KiwoomError
 
@@ -64,8 +64,8 @@ class WebApp:
         engines = self.manager.engines
         engine = engines.get(accountId) or next(iter(engines.values()), None)
         return {
-            "isDemo": self.isDemo, "mockDir": self.manager.mockDir, "realDir": self.manager.realDir,
-            "realAccounts": self.manager.realAccounts, "notices": self.manager.notices,
+            "isDemo": self.isDemo, "isReal": self.manager.isReal, "notices": self.manager.notices,
+            "useDir": self.manager.useDir, "otherDir": self.manager.otherDir, "otherAccounts": self.manager.otherAccounts,
             "accounts": [row.getSummary() for row in engines.values()], "detail": engine.getState() if engine is not None else None,
         }
 
@@ -122,7 +122,7 @@ class WebApp:
         return run
 
     async def _start(self, engine, body):
-        await engine.start(body.get("seq", ""))
+        await engine.start(body.get("seq", ""), body.get("isConfirmed"))
 
     async def _stop(self, engine, body):
         await engine.stop()
@@ -158,7 +158,9 @@ async def openDemo(manager, fakes):
 
 async def run(args):
     temp, fakes = tempfile.TemporaryDirectory(prefix="stock_demo_") if args.demo else None, []
-    manager = AccountManager(KEY_DIR, temp.name if temp else DATA_DIR)
+    # 같은 이름의 계좌라도 설정과 매매상태가 섞이지 않도록 실전투자는 따로 저장한다
+    dataDir = temp.name if temp else os.path.join(DATA_DIR, REAL_DIR) if args.real else DATA_DIR
+    manager = AccountManager(KEY_DIR, dataDir, isReal=args.real)
 
     webApp = WebApp(manager, args.port, args.demo)
     runner = web.AppRunner(webApp.app, access_log=None, shutdown_timeout=1)
@@ -172,7 +174,7 @@ async def run(args):
             scanTask = asyncio.create_task(manager.run())
 
         url = "http://127.0.0.1:{0}".format(args.port)
-        print("{0} 실행중: {1}".format("데모(가짜 시세)" if args.demo else "모의투자 자동매매", url))
+        print("{0} 실행중: {1}".format("데모(가짜 시세)" if args.demo else "[실전투자] 실제 돈으로 거래하는 자동매매" if args.real else "모의투자 자동매매", url))
         print("이 창을 닫으면 모든 계좌의 자동매매도 멈춥니다. 종료: Ctrl+C", flush=True)
         if not args.no_browser:
             webbrowser.open(url)
@@ -190,11 +192,15 @@ async def run(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="모의투자 전용 자동매매 웹버전")
-    parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--demo", action="store_true", help="App Key 없이 가짜 시세로 실행")
+    parser = argparse.ArgumentParser(description="자동매매 웹버전(기본: 모의투자)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--real", action="store_true", help="실전투자 서버에 연결하여 실제 돈으로 거래")
+    mode.add_argument("--demo", action="store_true", help="App Key 없이 가짜 시세로 실행")
+    parser.add_argument("--port", type=int, help="기본값: 8765, 실전투자는 8766")
     parser.add_argument("--no-browser", action="store_true", help="브라우저를 자동으로 열지 않음")
     args = parser.parse_args()
+    if args.port is None:  # 열어 둔 모의투자 화면이 실전투자에 연결되지 않도록 주소를 나눈다
+        args.port = 8766 if args.real else 8765
     sys.stdout.reconfigure(errors="replace")
     try:
         asyncio.run(run(args))

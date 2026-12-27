@@ -36,10 +36,10 @@ async def runAccount(args, seed):
     mode = rand.choice(("0", "auto:stock"))
     problems, maxSlots = [], 0
     async with Bench(stocks=stocks, seed=seed, cash=limit * 2, faults=dict(FAULTS[args.faults]), isAuto=True, tickSec=0.005, stepRate=0.004, flip=0.015, bias=0.77,
-                     cancelMode=rand.choice(("confirm", "echo", "silent")), settings=settings) as b:
+                     cancelMode=rand.choice(("confirm", "echo", "silent")), settings=settings, isReal=args.real) as b:
         b.engine.myStrategy.REJECT_WAIT_SEC = 1
         b.engine.RETRY_SEC = 1
-        await b.engine.start(mode)
+        await b.engine.start(mode, args.real)
         for second in range(args.seconds * 10):
             await asyncio.sleep(0.1)
             active = set(b.server.holdings) | {o["code"] for o in b.server.orders.values() if o["side"] == 1 and o["left"] > 0}
@@ -86,4 +86,5 @@ if __name__ == "__main__":
     parser.add_argument("--seconds", type=int, default=40)
     parser.add_argument("--accounts", type=int, default=1)
     parser.add_argument("--faults", choices=FAULTS, default="all")
+    parser.add_argument("--real", action="store_true", help="실전투자 수수료로 시험(가상 서버만 사용)")
     sys.exit(asyncio.run(main(parser.parse_args())))

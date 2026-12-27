@@ -1,5 +1,5 @@
 @echo off
-rem Mock-trading web version. Usage: run_web.cmd [--demo] [--port 8765] [--no-browser]
+rem Default is mock trading. --real trades with REAL MONEY. Usage: run_web.cmd [--real | --demo] [--port 8765] [--no-browser]
 cd /d "%~dp0"
 set PYTHONUTF8=1
 set UV=uv

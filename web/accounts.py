@@ -16,13 +16,14 @@ REAL_DIR = "실전투자"
 class AccountManager:
     SCAN_SEC = 2  # 키 폴더를 확인하는 간격
 
-    def __init__(self, keyDir, dataDir, createClient=KiwoomClient):
+    def __init__(self, keyDir, dataDir, createClient=None, isReal=False):
         self.keyDir = keyDir
-        self.mockDir = os.path.join(keyDir, MOCK_DIR)
-        self.realDir = os.path.join(keyDir, REAL_DIR)
-        self.realAccounts = []  # 실전투자 폴더에 보관중인 계좌ID(연결하지 않는다)
+        self.isReal = isReal
+        self.useName, self.otherName = (REAL_DIR, MOCK_DIR) if isReal else (MOCK_DIR, REAL_DIR)
+        self.useDir, self.otherDir = os.path.join(keyDir, self.useName), os.path.join(keyDir, self.otherName)
+        self.otherAccounts = []  # 다른 폴더에 보관중인 계좌ID(이번 실행에서는 연결하지 않는다)
         self.dataDir = dataDir
-        self.createClient = createClient
+        self.createClient = createClient or (lambda key: KiwoomClient(key, isReal=isReal))
         self.engines = {}  # {계좌ID: 매매엔진}
         self.keys = {}     # {계좌ID: 연결에 사용한 키}
         self.owners = {}   # {계좌번호: 그 계좌를 거래하는 엔진}
@@ -59,26 +60,28 @@ class AccountManager:
                         traceback.print_exc()
         self.notices = notices
 
-    # 모의투자 폴더의 키만 반환한다. 실전투자 폴더의 키는 파일이 올바른지만 확인하고 어느 서버로도 보내지 않는다
+    # 이번 실행에서 사용하는 폴더의 키만 반환한다. 다른 폴더의 키는 파일이 올바른지만 확인하고 어느 서버로도 보내지 않는다
     def _loadKeys(self):
-        for path in (self.mockDir, self.realDir):
+        for path in (self.useDir, self.otherDir):
             os.makedirs(path, exist_ok=True)
-        keys, mockNotices = loadKeys(self.mockDir)
-        realKeys, realNotices = loadKeys(self.realDir)
-        self.realAccounts = list(realKeys)
+        keys, useNotices = loadKeys(self.useDir)
+        otherKeys, otherNotices = loadKeys(self.otherDir)
+        self.otherAccounts = list(otherKeys)
 
-        notices = ["{0} 폴더 - {1}".format(name, text) for name, texts in ((MOCK_DIR, mockNotices), (REAL_DIR, realNotices)) for text in texts]
+        notices = ["{0} 폴더 - {1}".format(name, text)
+                   for name, texts in ((self.useName, useNotices), (self.otherName, otherNotices)) for text in texts]
         outside = [name for name in sorted(os.listdir(self.keyDir)) if name.lower().endswith(".txt")]
         if outside:
             notices.append("{0}: {1} 또는 {2} 폴더로 옮겨 주세요. keys 폴더에 바로 넣은 키는 사용하지 않습니다.".format(", ".join(outside), MOCK_DIR, REAL_DIR))
         appKeys = {key[0] for key in keys.values()}
-        for accountId in [accountId for accountId, key in realKeys.items() if key[0] in appKeys]:
+        for accountId in [accountId for accountId, key in otherKeys.items() if key[0] in appKeys]:
             notices.append("{0}: 같은 App Key가 {1} 폴더와 {2} 폴더에 모두 있습니다. 맞는 폴더에만 두세요.".format(accountId, MOCK_DIR, REAL_DIR))
         return keys, notices
 
     async def add(self, accountId, key):
-        engine = TradeEngine(os.path.join(self.dataDir, accountId), accountId)
+        engine = TradeEngine(os.path.join(self.dataDir, accountId), accountId, self.isReal)
         engine.claimAccount = self._claim
+        engine.isHeldByOther = self._isHeldByOther
         await engine.open(self.createClient(key))
         self.keys[accountId] = key
         self.engines = dict(sorted({**self.engines, accountId: engine}.items()))
@@ -94,6 +97,10 @@ class AccountManager:
     def _claim(self, engine, accountNo):
         owner = self.owners.setdefault(accountNo, engine)
         return None if owner is engine else owner.name
+
+    # 여러 계좌가 같은 종목에 함께 묶이거나, 한 계좌가 파는 주식을 다른 계좌가 사지 않게 한다
+    def _isHeldByOther(self, engine, code):
+        return any(code in other.myStrategy.getTradeStocks() for other in self.engines.values() if other is not engine)
 
     def rename(self, engine, name):
         name = name.strip()
